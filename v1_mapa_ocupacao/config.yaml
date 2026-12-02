@@ -1,0 +1,103 @@
+# ==============================================================================
+# MAPA 2D DE OCUPACAO - DETECTOR DE COLISAO LOGISTICO
+# Unico ponto de ajuste do sistema.
+# ==============================================================================
+
+# 1. Camera USB 5MP fixa, a 2,47 m do chao, filmando a 90 graus (nadir)
+camera:
+  indice: 0          # indice do dispositivo USB (0, 1, 2...). Rode "python -m core.camera" para descobrir
+  largura: 1920      # resolucao desejada; a camera pode negociar outra (o sistema se adapta)
+  altura: 1080
+  fps: 30
+  fps_minimo: 15     # abaixo disso o sistema avisa em alto e bom som. A taxa REAL e
+                     # medida na abertura, nunca presumida: esta camera ja entregou
+                     # 3 FPS a 1080p enquanto CAP_PROP_FPS reportava 0.0, e o mapa
+                     # mostrava o mesmo quadro repetido parecendo estar funcionando.
+
+# 2. Area de referencia e grade do mapa 2D
+grade:
+  px_por_metro: 400  # escala da vista top-down. 400 px/m => 1 cm = 4 px (perto da resolucao
+                     # nativa da camera a 2,47 m, ~6 px/cm); celula de 10 cm = 40 px exatos.
+                     # Com 200 px/m uma caneta (1 cm = 2 px) era apagada pela limpeza.
+  celula_cm: 10      # tamanho fisico de cada quadradinho do mapa 2D
+  fracao_minima: 0.03  # fracao de pixels ocupados para a celula acender (0.0 a 1.0)
+                       # baixa de proposito: o ruido ja foi removido antes (morfologia +
+                       # area minima), entao qualquer objeto real que toque a celula conta.
+                       # Uma caneta cobre so ~10% de uma celula de 10 cm.
+
+# 3. Deteccao de ocupacao (diferenca entre a base e o frame ao vivo)
+deteccao:
+  limiar_cor: 8.0         # distancia minima de cromaticidade no CIELAB (canais a,b)
+  limiar_lum: 15.0        # variacao de luminosidade forte o bastante para ser objeto, nao sombra
+  razao_sombra_min: 0.40  # sombra escurece L nesta faixa de razao (L_vivo / L_base)...
+  razao_sombra_max: 0.945 # ...preservando a cor; nessa condicao o pixel e descartado.
+                          # Era 0.92: sobrava uma faixa da penumbra (razao 0,92-0,93) que
+                          # nao era sombra e ja passava em limiar_lum -- virava um anel,
+                          # o preenchimento fechava o anel, e uma sombra de 50% acendia
+                          # 15 celulas. Platô medido onde tudo passa: 0,94 a 0,95. Acima
+                          # disso um objeto 'da cor do piso, 4% mais escuro' vira sombra.
+  sombra_simetrica: true  # trata tambem a sombra que estava na BASE e sumiu (chao fica
+                          # mais claro, mesma cor). Acontece quando a base e capturada com
+                          # alguem parado perto da area: medido, 8 celulas falsas so por
+                          # isso. Objetos claros (caixa/palete branco) sao preservados pela
+                          # regra da aresta nitida (ver limiar_gradiente).
+  peso_gradiente: 1.0     # contribuicao da diferenca de textura (Sobel). 0 desliga
+  limiar_gradiente: 80.0  # aresta nitida = borda de OBJETO. Medido: penumbra de sombra ate
+                          # 59 (lancada 50%) e 34 (sombra real que sumiu); borda de caixa
+                          # branca p90 ~300, de A4 branco sem aresta p90 100; ruido do piso
+                          # p99,9 = 11. Era 30, abaixo da penumbra: a borda da sombra virava
+                          # semente de objeto. Uma regiao com cara de sombra cercada de aresta
+                          # nitida (>= este valor em metade da borda) e tratada como objeto.
+  area_minima_cm2: 6.0    # componentes conexos menores que isso sao ruido e sao descartados
+                          # (uma caneta tem ~14 cm2; 100 cm2 descartava ela)
+  desfoque: 3             # kernel do desfoque de entrada (impar; 1 = sem desfoque)
+                          # troca ruido por precisao de borda: cada nivel engorda o
+                          # objeto ~0,5 cm por lado. 1 = borda exata porem ruidosa,
+                          # 3 = erro < 1 cm (recomendado), 5 = mais estavel e ~2 cm maior
+  detectar_fantasmas: true  # FANTASMA: algo estava no chao quando a base foi capturada e
+                            # saiu (cadeira empurrada, caixa retirada). O chao esta livre
+                            # mas difere da base. E reconhecido porque a aresta esta so na
+                            # BASE (o contorno do que saiu), nao no ao vivo. Nao conta no
+                            # mapa e aparece em lilas no painel 2 ('base desatualizada').
+  curar_fantasmas_s: 2.0    # fantasma que dura isso e corrigido na base sozinho. 0 = nunca;
+                            # ai o fantasma fica em lilas ate voce teclar B.
+  margem_seguranca_cm: 0.0  # dilatacao DELIBERADA do contorno, em cm. 0 = contorno real
+  compensacao_local_cm: 30.0  # janela da correcao de LUZ LOCAL (faixas de lampada, reflexos,
+                              # luz de janela diferente da hora da base). 0 desliga.
+                              # Menor corrige manchas menores; maior protege objetos grandes.
+  limiar_fraco: 0.5       # histerese espacial (como no Canny): pixel acima do limiar e
+                          # semente; acima de limiar_fraco x limiar so entra se estiver
+                          # ligado a uma semente. Recupera o MIOLO de objeto claro sobre
+                          # piso claro (antes: caixa clara de 40x30 cm detectada em 0%,
+                          # agora 91%). Medido no piso vazio: score p99,9 = 0,45.
+                          # 1.0 desliga (volta ao limiar simples).
+
+# 4. Estabilidade da grade (elimina cintilacao das celulas)
+estabilidade:
+  # Histerese no nivel da CELULA, nao do pixel: a celula acende em fracao_minima
+  # e so apaga abaixo de fracao_minima * histerese. Filtrar no tempo pixel a pixel
+  # seria pior -- ou erode o veiculo em movimento, ou deixa rastro do caminho ja
+  # percorrido. 1.0 desliga a histerese; 0.6 e o padrao.
+  histerese: 0.6
+  retencao_s: 0.2   # celula acende NA HORA e so apaga depois de ficar isso abaixo do
+                    # limiar. Mata o pisca-pisca da borda de objeto fino em cima da
+                    # divisa entre celulas (medido: 21 -> 2 trocas/s com a area quase
+                    # vazia). Custo: rastro de 0,2 s quando algo SAI -- o lado seguro.
+  # Um objeto so entra no mapa depois de aparecer em N quadros seguidos (N=3 a
+  # 30 FPS = 0,1 s). Mata as manchas que piscam um quadro so. E por OBJETO, nao
+  # por pixel: o objeto confirmado sai com a forma inteira, sem erosao nem rastro.
+  persistencia_frames: 3
+  movimento_max_cm: 6.0   # quanto um objeto pode andar entre quadros e continuar "o mesmo"
+
+# 5. Exibicao
+exibicao:
+  escala_painel: auto      # auto = encaixa o painel na tela (descontando a barra de tarefas).
+                           # Um numero (ex. 0.8) fixa a escala.
+  altura_painel: 520       # altura em pixels de cada uma das tres vistas do painel
+  nome_janela: "Mapa 2D de Ocupacao - Detector de Colisao"
+
+# 6. Caminhos dos arquivos gerados
+arquivos:
+  calibracao: "dados/calibracao.json"
+  base: "dados/base_topdown.png"
+  saidas: "dados/saidas"

@@ -1,0 +1,10 @@
+mapa2d-colisao - VERSAO 1 (congelada em 23/11/2026)
+
+Mapa 2D de ocupacao em tempo real: deteccao por diferenca contra a base,
+sombras nos dois sentidos, fantasmas com cura automatica, retencao de celula,
+deteccao em thread, painel encaixado na tela.
+
+Esta pasta e um retrato e NAO deve ser editada. O desenvolvimento continua em
+C:\Users\Aluno\mapa2d-colisao (versao 2: risco de colisao entre objetos).
+
+Para rodar esta versao:  cd C:\Users\Aluno\mapa2d-colisao-v1  e  python mapa2d.py
