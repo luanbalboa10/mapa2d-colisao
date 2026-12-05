@@ -5,7 +5,7 @@
 
 # 1. Camera USB 5MP fixa, a 2,47 m do chao, filmando a 90 graus (nadir)
 camera:
-  indice: 0          # indice do dispositivo USB (0, 1, 2...). Rode "python -m core.camera" para descobrir
+  indice: 1          # indice do dispositivo USB (0, 1, 2...). Rode "python -m core.camera" para descobrir
   largura: 1920      # resolucao desejada; a camera pode negociar outra (o sistema se adapta)
   altura: 1080
   fps: 30
@@ -89,14 +89,58 @@ estabilidade:
   persistencia_frames: 3
   movimento_max_cm: 6.0   # quanto um objeto pode andar entre quadros e continuar "o mesmo"
 
-# 5. Exibicao
+# 5. Risco de colisao
+colisao:
+  habilitado: true
+  modo: qrcode                 # qrcode = so o objeto com o QR code (secao 5b) e vigiado,
+                               #          contra todas as outras formas (core/colisao_qr.py)
+                               # todos  = cada par de objetos detectados (core/colisao.py)
+  velocidade_minima_cm_s: 5.0  # abaixo disso o objeto e considerado parado
+  janela_velocidade_s: 0.4     # historico usado para estimar a velocidade
+  portao_cm: 25.0              # quanto um objeto pode se deslocar e continuar sendo "o mesmo"
+  perda_rastro_s: 0.5          # objeto sumido por mais que isso e esquecido
+  contato_cm: 3.0              # folga que ja conta como contato
+  distancia_alta_cm: 10.0      # RISCO ALTO: folga ate isso, se aproximando...
+  tempo_alto_s: 1.5            # ...ou contato previsto em ate isso
+  distancia_media_cm: 25.0     # RISCO MEDIO: folga ate isso, se aproximando...
+  tempo_medio_s: 3.0           # ...ou contato previsto em ate isso
+  retencao_alerta_s: 0.5       # o alerta so desce depois disso (nao pisca no limite)
+  area_minima_cm2: 25.0        # objetos menores nao entram na analise de risco
+  raio_agrupar_cm: 1.5         # fragmentos mais proximos que isso viram um objeto so
+  variacao_area_max: 0.35      # (modo todos) mudanca brusca de area zera o historico de velocidade
+  # -- so no modo qrcode --
+  margem_molde_cm: 1.5         # quando o objeto encosta em algo e as manchas se juntam, o que
+                               # estiver a mais que isso do molde dele e obstaculo. Fica sempre
+                               # abaixo de contato_cm (senao o encosto nunca daria CONTATO).
+  tolerancia_molde: 0.2        # mancha do QR com area ate +-20% do molde = so o objeto ("livre");
+                               # maior = encostado em algo; menor = cortado pela borda/parcial
+  reaprender_s: 0.5            # area diferente do molde, estavel por isso e sem alerta: a forma
+                               # mudou de verdade (carga colocada/retirada) e e reaprendida
+
+# 5b. Marcador do objeto vigiado (modo qrcode). Gere o QR com: python gerar_qrcode.py
+marcador:
+  tipo: aruco        # qrcode, ou aruco (mais robusto em movimento: ver README)
+  texto: "ALVO"      # conteudo do QR do objeto vigiado; "" aceita qualquer QR
+  aruco_id: 7        # (tipo aruco) id do marcador; -1 aceita qualquer um
+  aruco_dicionario: "4X4_50"
+  busca_local: 2.5   # travado no QR, procura so numa janela de (lados do QR) em volta dele
+  varredura_s: 0.2   # perdido, a busca na area inteira (~30-50 ms) roda no maximo a cada isso
+
+# 6. Alarme fisico na ESP32 (firmware/alerta_colisao)
+esp32:
+  habilitado: true
+  porta: auto        # "auto" procura a placa (CH343/CP210x/USB nativa); ou fixe, ex.: COM18
+  baud: 115200
+  reenvio_s: 0.3     # o nivel e reenviado nesse intervalo; sem isso por 2 s a placa pisca azul
+
+# 7. Exibicao
 exibicao:
   escala_painel: auto      # auto = encaixa o painel na tela (descontando a barra de tarefas).
                            # Um numero (ex. 0.8) fixa a escala.
   altura_painel: 520       # altura em pixels de cada uma das tres vistas do painel
   nome_janela: "Mapa 2D de Ocupacao - Detector de Colisao"
 
-# 6. Caminhos dos arquivos gerados
+# 8. Caminhos dos arquivos gerados
 arquivos:
   calibracao: "dados/calibracao.json"
   base: "dados/base_topdown.png"

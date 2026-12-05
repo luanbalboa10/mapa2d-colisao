@@ -93,9 +93,11 @@ class Risco:
         return (min(self.a, self.b), max(self.a, self.b))
 
     def descrever(self):
-        t = f"{self.tempo_s:.1f} s" if np.isfinite(self.tempo_s) else "-"
-        return (f"#{self.a} x #{self.b}: {self.nivel.upper()} | folga {self.folga_cm:.0f} cm"
-                f" | aproximando a {self.aproximacao_cm_s:.0f} cm/s | contato em {t} ({self.motivo})")
+        texto = (f"#{self.a} x #{self.b}: {self.nivel.upper()} | folga {self.folga_cm:.0f} cm"
+                 f" | aproximando a {self.aproximacao_cm_s:.0f} cm/s")
+        if np.isfinite(self.tempo_s) and self.nivel != "contato" and "contato em" not in self.motivo:
+            texto += f" | contato em {self.tempo_s:.1f} s"
+        return f"{texto} | {self.motivo}"
 
 
 def _caixas_sobrepoem(a, b, folga=0):

@@ -1,0 +1,541 @@
+"""
+Risco de colisao de UM objeto vigiado -- o que leva o QR code -- contra todas
+as outras formas detectadas na area.
+
+Por que um objeto marcado, e nao todos os pares (core/colisao.py):
+  - identidade: o QR diz qual mancha e o veiculo. Nao ha como trocar de id
+    quando duas manchas se juntam ou uma se parte;
+  - velocidade: vem do CENTRO DO QR, um ponto impresso e rigido. Nao depende
+    do contorno da mancha, que cresce quando encosta em algo, encolhe quando
+    sai pela borda da area e treme com a sombra;
+  - orientacao: os 4 cantos do QR dao o angulo do veiculo.
+
+A cada quadro:
+
+  1. Pose. Posicao e angulo do QR. Sem QR neste quadro (borrado em movimento),
+     a pose e prevista pela velocidade e corrigida pelo centroide da mancha,
+     se a mancha estiver "limpa" (ver 2). Sem QR por mais de `perda_rastro_s`,
+     o objeto e dado como ausente e o alarme se cala.
+  2. Molde. A forma do objeto e aprendida no referencial do QR enquanto a
+     mancha que contem o QR tem a area esperada. Quando ele encosta em algo, as
+     duas manchas viram uma (area maior que o molde): o molde, levado para a
+     pose atual, diz o que e veiculo e o que e obstaculo. O molde e reaprendido
+     sozinho se a area mudar de forma estavel sem que haja alerta (carga
+     colocada/retirada, molde aprendido com algo encostado).
+  3. Obstaculos: toda forma detectada que nao e o objeto vigiado. Cada um e
+     rastreado entre quadros e tem velocidade propria (pelo centroide), e o
+     risco usa a velocidade RELATIVA: uma caixa empurrada contra o objeto
+     parado alerta do mesmo jeito que o objeto indo ate a caixa.
+  4. Risco:
+       - folga: a menor distancia entre o contorno do objeto e um obstaculo;
+       - tempo ate o contato: o contorno e EMPURRADO ao longo da velocidade
+         (sphere tracing sobre a transformada de distancia dos obstaculos) ate
+         encostar em algo. Vale para qualquer formato: o obstaculo que esta na
+         frente conta, o que esta do lado (andando paralelo) nao;
+       - aproximacao: a velocidade projetada na linha dos pontos mais proximos.
+
+Niveis (iguais ao modo antigo): CONTATO > ALTO > MEDIO. Sobe na hora, desce
+depois de `retencao_alerta_s`.
+"""
+
+import logging
+from collections import deque
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+from core.colisao import PESO, Risco
+
+log = logging.getLogger(__name__)
+
+ID_ALVO = 0
+
+
+@dataclass
+class Forma:
+    """Objeto desenhavel (mesma interface que render/celulas_em_risco usam)."""
+
+    id: int
+    mascara: np.ndarray
+    contornos: list
+    centro_m: np.ndarray
+    velocidade: np.ndarray = field(default_factory=lambda: np.zeros(2))
+    rotulo: str = None
+
+    @property
+    def rapidez_cm_s(self):
+        return float(np.hypot(*self.velocidade)) * 100.0
+
+
+class RiscoQR(Risco):
+    def descrever(self):
+        texto = (f"QR x obstaculo: {self.nivel.upper()} | folga {self.folga_cm:.0f} cm"
+                 f" | aproximando a {self.aproximacao_cm_s:.0f} cm/s")
+        if np.isfinite(self.tempo_s) and self.nivel != "contato" and "contato em" not in self.motivo:
+            texto += f" | contato em {self.tempo_s:.1f} s"
+        return f"{texto} | {self.motivo}"
+
+
+def _rot(angulo):
+    c, s = np.cos(angulo), np.sin(angulo)
+    return np.array([[c, -s], [s, c]])
+
+
+class MonitorAlvoQR:
+    def __init__(
+        self,
+        px_por_metro,
+        velocidade_minima_cm_s=5.0,
+        janela_velocidade_s=0.4,
+        perda_rastro_s=0.5,
+        contato_cm=3.0,
+        distancia_alta_cm=10.0,
+        distancia_media_cm=25.0,
+        tempo_alto_s=1.5,
+        tempo_medio_s=3.0,
+        retencao_alerta_s=0.5,
+        area_minima_cm2=25.0,
+        raio_agrupar_cm=1.5,
+        margem_molde_cm=1.5,
+        tolerancia_molde=0.2,
+        reaprender_s=0.5,
+        portao_cm=25.0,
+        variacao_area_max=0.35,
+    ):
+        self.px_por_metro = float(px_por_metro)
+        self.px_por_cm = self.px_por_metro / 100.0
+        self.v_min = float(velocidade_minima_cm_s) / 100.0
+        self.janela_s = float(janela_velocidade_s)
+        self.perda_s = float(perda_rastro_s)
+        self.contato_cm = float(contato_cm)
+        self.dist_alta_cm = float(distancia_alta_cm)
+        self.dist_media_cm = float(distancia_media_cm)
+        self.tempo_alto_s = float(tempo_alto_s)
+        self.tempo_medio_s = float(tempo_medio_s)
+        self.retencao_s = float(retencao_alerta_s)
+        self.area_minima_px = float(area_minima_cm2) * self.px_por_cm ** 2
+        self.tol = float(tolerancia_molde)
+        self.reaprender_s = float(reaprender_s)
+        self.portao_obst_m = float(portao_cm) / 100.0
+        self.variacao_area_max = float(variacao_area_max)
+
+        raio = max(1, int(round(float(raio_agrupar_cm) * self.px_por_cm)))
+        self._k_agrupar = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * raio + 1,) * 2)
+        # A margem precisa ficar ABAIXO do contato: e a folga que sobra entre o
+        # molde e o obstaculo quando os dois viraram uma mancha so.
+        margem = min(float(margem_molde_cm), 0.8 * self.contato_cm)
+        rm = max(1, int(round(margem * self.px_por_cm)))
+        self._k_margem = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rm + 1,) * 2)
+        # Sobras do proprio veiculo em volta do molde (molde nao bate pixel a
+        # pixel com a mancha): finas, sao removidas por uma abertura.
+        ra = max(1, int(round(1.0 * self.px_por_cm)))
+        self._k_sobra = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ra + 1,) * 2)
+
+        self.limpar()
+
+    # -- API ----------------------------------------------------------------
+
+    def limpar(self):
+        """Esquece tudo, inclusive o molde (ex.: depois de trocar a base)."""
+        self.molde = None             # contornos (lista de (N,2) em metros, referencial do QR)
+        self.area_molde_px = 0.0
+        self._offset_local = np.zeros(2)  # centroide do objeto no referencial do QR (m)
+        self.reaprender()
+        self.pose_m = None            # (centro_m, angulo)
+        self.visto_em = -1e9
+        self.velocidade = np.zeros(2)
+        self.historico = deque(maxlen=90)
+        self._alerta = None           # (RiscoQR, instante)
+        self._obst = []               # obstaculos rastreados (para a velocidade deles)
+        self.estado = "procurando QR"
+
+    def reaprender(self):
+        """Joga o molde fora: a forma e aprendida de novo no proximo quadro limpo."""
+        self.molde = None
+        self.area_molde_px = 0.0
+        self._candidato = None        # (area, desde) para reaprender sozinho
+
+    def atualizar(self, resultado, pose, t):
+        """
+        `pose`: PoseQR deste quadro ou None. Devolve (formas, riscos) -- formas
+        com o objeto vigiado (id 0) primeiro; riscos com no maximo um item.
+        """
+        m = (resultado.mascara > 0).astype(np.uint8)
+        h, w = m.shape
+
+        # 1. pose -----------------------------------------------------------
+        medido = pose is not None
+        if medido:
+            centro, angulo = np.asarray(pose.centro_m, float), float(pose.angulo)
+        elif self.pose_m is not None and t - self.visto_em <= self.perda_s:
+            centro = self.pose_m[0] + self.velocidade * (t - self.visto_em)
+            angulo = self.pose_m[1]
+        else:
+            if self.pose_m is not None:
+                log.warning("objeto vigiado perdido: QR fora de vista ha mais de %.1f s", self.perda_s)
+            self.pose_m, self._alerta = None, None
+            self.velocidade = np.zeros(2)
+            self.historico.clear()
+            self.estado = "QR nao encontrado"
+            return [], []
+
+        # 2. mancha do objeto -------------------------------------------------
+        n, rot = cv2.connectedComponents(cv2.dilate(m, self._k_agrupar), connectivity=8)
+        rot = rot * m          # rotulo do grupo, so nos pixels detectados
+        rotulo = self._rotulo_do_objeto(rot, pose, centro, angulo, (h, w))
+        mancha = (rot == rotulo) if rotulo else np.zeros((h, w), bool)
+        area = float(mancha.sum())
+        cortada = False
+        if area:
+            ys, xs = np.nonzero(mancha)
+            cortada = xs.min() <= 1 or ys.min() <= 1 or xs.max() >= w - 2 or ys.max() >= h - 2
+
+        if self.molde is None:
+            razao = 1.0
+            if area >= self.area_minima_px and not cortada and medido:
+                self._aprender(mancha, centro, angulo, t)
+                self.estado = "molde aprendido"
+            else:
+                self.estado = "aprendendo a forma"
+        else:
+            razao = area / self.area_molde_px if self.area_molde_px else 0.0
+        limpa = bool(self.molde is not None and area and abs(razao - 1.0) <= self.tol)
+
+        if limpa and not medido:
+            # QR borrado, mas a mancha e so o objeto: o centroide dela corrige a previsao
+            centro = (np.array(self._centroide(mancha)) / self.px_por_metro
+                      - _rot(angulo) @ self._offset_local)
+        if limpa and medido and not cortada:
+            self._aprender(mancha, centro, angulo, t)    # acompanha mudancas lentas
+        if self.molde is not None and not limpa:
+            self._talvez_reaprender(mancha, area, razao, cortada, medido, centro, angulo, t)
+
+        if self.molde is None:
+            pegada = mancha
+            self.estado = "aprendendo a forma"
+        elif limpa:
+            pegada = mancha
+            self.estado = "livre"
+        else:
+            pegada = self._molde_na_pose(centro, angulo, (h, w))
+            self.estado = "encostado/fundido" if razao > 1 + self.tol else (
+                "parcial (borda ou QR perdido)" if area else "so o QR")
+
+        # 3. velocidade ------------------------------------------------------
+        self.pose_m = (centro, angulo)
+        if medido or limpa:
+            self.visto_em = t
+            self.historico.append((t, centro.copy()))
+            self.velocidade = self._velocidade(t)
+
+        # 4. obstaculos ------------------------------------------------------
+        if limpa or self.molde is None:
+            obst = m.astype(bool) & ~(rot == rotulo) if rotulo else m.astype(bool)
+            obst = self._sem_pequenos(obst.astype(np.uint8))
+        else:
+            tirar = cv2.dilate(pegada.astype(np.uint8), self._k_margem) > 0
+            obst = (m > 0) & ~tirar
+            obst = cv2.morphologyEx(obst.astype(np.uint8), cv2.MORPH_OPEN, self._k_sobra)
+            obst = self._sem_pequenos(obst)
+
+        alvo = Forma(ID_ALVO, pegada.astype(bool), self._contornos(pegada), centro.copy(),
+                     self.velocidade.copy(), rotulo="QR")
+        bruto, obstaculo = self._risco(alvo, obst, t)
+        riscos = self._reter(bruto, t)
+        formas = [alvo]
+        if riscos and obstaculo is not None:
+            formas.append(obstaculo)
+        return formas, riscos
+
+    # -- molde --------------------------------------------------------------
+
+    def _rotulo_do_objeto(self, rot, pose, centro, angulo, forma):
+        h, w = forma
+        if pose is not None:
+            x, y = (int(round(v)) for v in pose.cantos_px.mean(axis=0))
+            if 0 <= x < w and 0 <= y < h and rot[y, x]:
+                return int(rot[y, x])
+            poli = np.zeros((h, w), np.uint8)
+            cv2.fillConvexPoly(poli, np.round(pose.cantos_px).astype(np.int32), 1)
+            regiao = rot[poli > 0]
+        elif self.molde is not None:
+            regiao = rot[self._molde_na_pose(centro, angulo, forma)]
+        else:
+            return 0
+        regiao = regiao[regiao > 0]
+        if regiao.size == 0:
+            return 0
+        return int(np.bincount(regiao).argmax())
+
+    def _aprender(self, mancha, centro, angulo, t):
+        conts, _ = cv2.findContours(mancha.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not conts:
+            return
+        r_inv = _rot(-angulo)
+        primeira = self.molde is None
+        self.molde = [((c.reshape(-1, 2) / self.px_por_metro - centro) @ r_inv.T) for c in conts]
+        self.area_molde_px = float(mancha.sum())
+        self._offset_local = r_inv @ (np.array(self._centroide(mancha)) / self.px_por_metro - centro)
+        self._candidato = None
+        if primeira:
+            log.info("forma do objeto vigiado aprendida: %.0f cm2", self.area_molde_px / self.px_por_cm ** 2)
+
+    def _talvez_reaprender(self, mancha, area, razao, cortada, medido, centro, angulo, t):
+        """
+        Area diferente do molde de forma ESTAVEL por `reaprender_s`:
+          - menor, sem estar cortada pela borda: o molde foi aprendido com algo
+            encostado, ou a carga saiu;
+          - maior, com o objeto andando e sem nenhum alerta: o que esta colado
+            nele anda junto, entao e parte dele (carga colocada). Com alerta, e
+            o obstaculo em que ele bateu -- nao vira molde.
+        """
+        if not medido or cortada or area < self.area_minima_px:
+            self._candidato = None
+            return
+        menor = razao < 1 - self.tol
+        maior = (razao > 1 + self.tol and self._alerta is None
+                 and float(np.hypot(*self.velocidade)) >= self.v_min)
+        if not (menor or maior):
+            self._candidato = None
+            return
+        if self._candidato is None or abs(area / self._candidato[0] - 1) > 0.1:
+            self._candidato = (area, t)
+            return
+        if t - self._candidato[1] >= self.reaprender_s:
+            log.info("forma do objeto vigiado mudou (%.0f -> %.0f cm2): molde reaprendido",
+                     self.area_molde_px / self.px_por_cm ** 2, area / self.px_por_cm ** 2)
+            self._aprender(mancha, centro, angulo, t)
+
+    def _molde_na_pose(self, centro, angulo, forma):
+        img = np.zeros(forma, np.uint8)
+        if self.molde:
+            r = _rot(angulo)
+            polis = [np.round((p @ r.T + centro) * self.px_por_metro).astype(np.int32) for p in self.molde]
+            cv2.fillPoly(img, polis, 1)
+        return img > 0
+
+    # -- auxiliares ---------------------------------------------------------
+
+    @staticmethod
+    def _centroide(mancha):
+        ys, xs = np.nonzero(mancha)
+        return float(xs.mean()), float(ys.mean())
+
+    @staticmethod
+    def _contornos(mascara):
+        conts, _ = cv2.findContours(mascara.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        return list(conts)
+
+    def _sem_pequenos(self, m):
+        n, rot, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+        manter = np.zeros(n, bool)
+        manter[1:] = stats[1:, cv2.CC_STAT_AREA] >= self.area_minima_px
+        return manter[rot]
+
+    def _velocidade(self, t):
+        """Reta posicao x tempo do centro do QR na janela; zero sem historico suficiente."""
+        return self._regressao(self.historico, t)
+
+    def _regressao(self, historico, t):
+        pts = [p for p in historico if t - p[0] <= self.janela_s]
+        if len(pts) < 3 or pts[-1][0] - pts[0][0] < 0.15:
+            return np.zeros(2)
+        tt = np.array([p[0] for p in pts])
+        xy = np.array([p[1] for p in pts])
+        tt = tt - tt.mean()
+        den = float((tt ** 2).sum())
+        if den <= 0:
+            return np.zeros(2)
+        return (tt[:, None] * (xy - xy.mean(axis=0))).sum(axis=0) / den
+
+    # -- risco --------------------------------------------------------------
+
+    def _rastrear_obstaculos(self, n, stats, cents, t):
+        """
+        Liga cada obstaculo ao do quadro anterior (centro mais proximo, area
+        parecida) e mede a velocidade dele. Sem isso, empurrar uma caixa contra
+        o objeto do QR PARADO nao dava alerta nenhum: so ele tinha velocidade.
+        Devolve {rotulo: velocidade m/s}.
+        """
+        atuais = {}
+        for lab in range(1, n):
+            atuais[lab] = (cents[lab] / self.px_por_metro, float(stats[lab, cv2.CC_STAT_AREA]))
+        pares = []
+        for i, r in enumerate(self._obst):
+            dt = max(0.0, t - r["t"])
+            previsto = r["centro"] + r["vel"] * dt
+            portao = self.portao_obst_m + float(np.hypot(*r["vel"])) * dt
+            for lab, (c, a) in atuais.items():
+                d = float(np.hypot(*(c - previsto)))
+                if d <= portao and 0.5 <= a / max(r["area"], 1.0) <= 2.0:
+                    pares.append((d, i, lab))
+        pares.sort()
+        usados_r, usados_l, novos, vel = set(), set(), [], {}
+        for _, i, lab in pares:
+            if i in usados_r or lab in usados_l:
+                continue
+            usados_r.add(i)
+            usados_l.add(lab)
+            r = self._obst[i]
+            c, a = atuais[lab]
+            if not (1 - self.variacao_area_max) <= a / max(r["area"], 1.0) <= 1 / (1 - self.variacao_area_max):
+                r["hist"].clear()        # juntou/partiu: o centroide salta, nao e movimento
+            r["hist"].append((t, c))
+            r.update(centro=c, area=a, t=t, vel=self._regressao(r["hist"], t))
+            novos.append(r)
+            vel[lab] = r["vel"]
+        for lab, (c, a) in atuais.items():
+            if lab not in usados_l:
+                h = deque(maxlen=90)
+                h.append((t, c))
+                novos.append(dict(centro=c, area=a, t=t, vel=np.zeros(2), hist=h))
+                vel[lab] = np.zeros(2)
+        self._obst = novos
+        return vel
+
+    def _risco(self, alvo, obst, t):
+        """
+        Para cada obstaculo ao alcance, com a velocidade RELATIVA (objeto do QR
+        menos obstaculo) -- vale tanto para o objeto indo ate a caixa quanto para
+        a caixa vindo ate o objeto parado:
+          - folga: menor distancia entre os contornos;
+          - tempo ate o contato: o contorno do objeto e empurrado ao longo da
+            velocidade relativa (sphere tracing sobre a transformada de distancia
+            daquele obstaculo) ate encostar;
+          - aproximacao: velocidade relativa na linha dos pontos mais proximos.
+        Fica o pior obstaculo.
+        """
+        n, rot, stats, cents = cv2.connectedComponentsWithStats(obst.astype(np.uint8), connectivity=8)
+        vel_obst = self._rastrear_obstaculos(n, stats, cents, t)
+        if n <= 1 or not alvo.mascara.any():
+            return None, None
+        h, w = obst.shape
+
+        pts = np.vstack([c.reshape(-1, 2) for c in
+                         cv2.findContours(alvo.mascara.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                          cv2.CHAIN_APPROX_NONE)[0]]).astype(float)
+        if len(pts) > 400:
+            pts = pts[np.linspace(0, len(pts) - 1, 400).astype(int)]
+        ax0, ay0 = pts.min(axis=0)
+        ax1, ay1 = pts.max(axis=0)
+
+        def amostrar(campo, p):
+            xi, yi = np.round(p[:, 0]).astype(int), np.round(p[:, 1]).astype(int)
+            dentro = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
+            d = np.full(len(p), np.inf)
+            d[dentro] = campo[yi[dentro], xi[dentro]]   # fora da area: nada conhecido
+            return d
+
+        ja_em_alerta = self._alerta is not None
+        v_alvo = alvo.velocidade
+        pior = None
+        for lab in range(1, n):
+            v_obst = vel_obst.get(lab, np.zeros(2))
+            v = v_alvo - v_obst                          # objeto do QR visto pelo obstaculo
+            rapidez = float(np.hypot(*v))
+
+            # descarte barato: nem vindo de frente alcanca dentro do horizonte
+            x, y, bw, bh = (int(q) for q in stats[lab, :4])
+            gx = max(0.0, max(ax0, x) - min(ax1, x + bw - 1) - 1)
+            gy = max(0.0, max(ay0, y) - min(ay1, y + bh - 1) - 1)
+            alcance_cm = max(self.dist_media_cm, rapidez * 100 * self.tempo_medio_s, self.contato_cm)
+            if float(np.hypot(gx, gy)) / self.px_por_cm > alcance_cm:
+                continue
+
+            so_ele = rot == lab
+            dist = cv2.distanceTransform((~so_ele).astype(np.uint8), cv2.DIST_L2, 5)
+            d0 = amostrar(dist, pts)
+            k = int(np.argmin(d0))
+            if not np.isfinite(d0[k]):
+                continue
+            folga_cm = float(d0[k]) / self.px_por_cm
+            pa = pts[k]
+            pb = self._mais_proximo(so_ele, pa, d0[k])
+
+            tempo = float("inf")
+            if rapidez >= self.v_min and d0[k] > 0:
+                direcao = v / rapidez
+                # Ja mais perto que o contato (passando rente, ou encostado e saindo):
+                # so conta se chegar MAIS perto do que ja esta. Sem isso, andar
+                # paralelo a 2 cm de uma parede dava "contato em 0 s".
+                contato_px = min(self.contato_cm * self.px_por_cm, 0.5 * float(d0[k]))
+                alcance_px = rapidez * self.tempo_medio_s * self.px_por_metro + contato_px
+                s = 0.0
+                for _ in range(80):
+                    d = amostrar(dist, pts + direcao * s)
+                    j = int(np.argmin(d))
+                    if not np.isfinite(d[j]) or s > alcance_px:
+                        break
+                    if d[j] <= contato_px:
+                        tempo = (s / self.px_por_metro) / rapidez
+                        break
+                    s += max(float(d[j]) - contato_px, 0.5)
+
+            normal = pb - pa
+            if not np.any(normal):
+                normal = v if rapidez > 0 else np.array([1.0, 0.0])
+            aprox = float(np.dot(v, normal / np.linalg.norm(normal)))    # m/s, > 0 = se aproximando
+
+            nivel, motivo = self._nivel(folga_cm, aprox, tempo, rapidez, ja_em_alerta)
+            if not nivel:
+                continue
+            chave = (PESO[nivel], -tempo, -folga_cm)
+            if pior is None or chave > pior[0]:
+                pior = (chave, nivel, motivo, folga_cm, aprox, tempo, pa, pb, lab, v_obst)
+        if pior is None:
+            return None, None
+
+        _, nivel, motivo, folga_cm, aprox, tempo, pa, pb, lab, v_obst = pior
+        mo = rot == lab
+        obstaculo = Forma(lab, mo, self._contornos(mo), cents[lab] / self.px_por_metro, v_obst.copy())
+        risco = RiscoQR(ID_ALVO, lab, nivel, folga_cm, aprox * 100.0, tempo,
+                        tuple(int(round(c)) for c in pa), tuple(int(round(c)) for c in pb), motivo)
+        return risco, obstaculo
+
+    def _nivel(self, folga_cm, aprox, tempo, rapidez, ja_em_alerta):
+        fechando = rapidez >= self.v_min and (np.isfinite(tempo) or aprox >= self.v_min)
+        if folga_cm <= self.contato_cm and (fechando or ja_em_alerta):
+            return "contato", f"folga de {folga_cm:.0f} cm depois de se aproximar"
+        if fechando and (tempo <= self.tempo_alto_s or folga_cm <= self.dist_alta_cm):
+            return "alto", (f"contato em {tempo:.1f} s" if tempo <= self.tempo_alto_s
+                            else f"a {folga_cm:.0f} cm e se aproximando")
+        if fechando and (tempo <= self.tempo_medio_s or folga_cm <= self.dist_media_cm):
+            return "medio", (f"contato em {tempo:.1f} s" if tempo <= self.tempo_medio_s
+                             else f"a {folga_cm:.0f} cm e se aproximando")
+        return None, ""
+
+    @staticmethod
+    def _mais_proximo(obst, p, raio):
+        """Pixel de obstaculo mais perto de p (busca so numa janela de lado ~2*raio)."""
+        h, w = obst.shape
+        r = int(np.ceil(raio)) + 2
+        x0, y0 = max(0, int(p[0]) - r), max(0, int(p[1]) - r)
+        x1, y1 = min(w, int(p[0]) + r + 1), min(h, int(p[1]) + r + 1)
+        ys, xs = np.nonzero(obst[y0:y1, x0:x1])
+        if len(xs) == 0:
+            return np.asarray(p, float)
+        d = (xs + x0 - p[0]) ** 2 + (ys + y0 - p[1]) ** 2
+        i = int(np.argmin(d))
+        return np.array([xs[i] + x0, ys[i] + y0], float)
+
+    def _reter(self, risco, t):
+        """Sobe na hora; so desce (ou some) depois de `retencao_alerta_s`."""
+        if risco is not None:
+            anterior = self._alerta
+            if anterior is None or PESO[risco.nivel] >= PESO[anterior[0].nivel]:
+                if anterior is None or risco.nivel != anterior[0].nivel:
+                    log.warning("RISCO %s", risco.descrever())
+                self._alerta = (risco, t)
+            elif t - anterior[1] > self.retencao_s:
+                log.info("risco diminuiu: %s", risco.descrever())
+                self._alerta = (risco, t)
+            else:
+                antigo = anterior[0]
+                antigo.folga_cm, antigo.tempo_s = risco.folga_cm, risco.tempo_s
+                antigo.aproximacao_cm_s = risco.aproximacao_cm_s
+                antigo.ponto_a, antigo.ponto_b = risco.ponto_a, risco.ponto_b
+        elif self._alerta is not None and t - self._alerta[1] > self.retencao_s:
+            log.info("risco encerrado")
+            self._alerta = None
+        return [self._alerta[0]] if self._alerta else []
