@@ -118,7 +118,9 @@ def main():
 
     cam = Camera(indice=cfg["camera"]["indice"], largura=res_cam[0],
                  altura=res_cam[1], fps=cfg["camera"]["fps"],
-                 fps_minimo=cfg["camera"].get("fps_minimo", 0))
+                 fps_minimo=cfg["camera"].get("fps_minimo", 0),
+                 travar_imagem=cfg["camera"].get("travar_imagem", False),
+        arquivo_ajustes=cfg["arquivos"].get("ajustes_camera"))
     if not cam.iniciar():
         print("\nERRO: nao foi possivel abrir a camera.")
         return 1
