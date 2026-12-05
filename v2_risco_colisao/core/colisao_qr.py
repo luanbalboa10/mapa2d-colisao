@@ -99,7 +99,7 @@ class MonitorAlvoQR:
         raio_agrupar_cm=1.5,
         margem_molde_cm=1.5,
         tolerancia_molde=0.2,
-        reaprender_s=0.5,
+        reaprender_s=1.5,
         portao_cm=25.0,
         variacao_area_max=0.35,
     ):
@@ -131,6 +131,8 @@ class MonitorAlvoQR:
         # pixel com a mancha): finas, sao removidas por uma abertura.
         ra = max(1, int(round(1.0 * self.px_por_cm)))
         self._k_sobra = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ra + 1,) * 2)
+        rp = max(1, int(round((margem + 1.5) * self.px_por_cm)))
+        self._k_perto = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rp + 1,) * 2)
 
         self.limpar()
 
@@ -155,6 +157,9 @@ class MonitorAlvoQR:
         self.molde = None
         self.area_molde_px = 0.0
         self._candidato = None        # (area, desde) para reaprender sozinho
+        self._reaprendendo = False
+        self._acc = None              # media das manchas no referencial do QR (ver _aprender)
+        self._n_acc = 0
 
     def atualizar(self, resultado, pose, t):
         """
@@ -164,12 +169,25 @@ class MonitorAlvoQR:
         m = (resultado.mascara > 0).astype(np.uint8)
         h, w = m.shape
 
+        # 2a. grupos de pixels detectados (usados ja na conferencia da pose)
+        n, rot = cv2.connectedComponents(cv2.dilate(m, self._k_agrupar), connectivity=8)
+        rot = rot * m          # rotulo do grupo, so nos pixels detectados
+
         # 1. pose -----------------------------------------------------------
+        if (pose is not None and not getattr(pose, "lido", True)
+                and not self._rotulo_do_objeto(rot, pose, None, None, (h, w))):
+            # Pose so rastreada (bits nao lidos) num lugar onde o detector nao ve
+            # nada: o marcador preto sobre o piso SEMPRE aparece como objeto, entao
+            # o rastreio pegou algo que esta na base (ralo, rejunte). Descarta.
+            pose = None
         medido = pose is not None
         if medido:
             centro, angulo = np.asarray(pose.centro_m, float), float(pose.angulo)
         elif self.pose_m is not None and t - self.visto_em <= self.perda_s:
-            centro = self.pose_m[0] + self.velocidade * (t - self.visto_em)
+            # Extrapola no maximo _PREVISAO_MAX_S: o carrinho freia e vira rapido,
+            # e meio segundo a 30 cm/s jogava o contorno 15 cm a frente -- em
+            # cima do ralo, com um CONTATO falso.
+            centro = self.pose_m[0] + self.velocidade * min(t - self.visto_em, self._PREVISAO_MAX_S)
             angulo = self.pose_m[1]
         else:
             if self.pose_m is not None:
@@ -181,8 +199,6 @@ class MonitorAlvoQR:
             return [], []
 
         # 2. mancha do objeto -------------------------------------------------
-        n, rot = cv2.connectedComponents(cv2.dilate(m, self._k_agrupar), connectivity=8)
-        rot = rot * m          # rotulo do grupo, so nos pixels detectados
         rotulo = self._rotulo_do_objeto(rot, pose, centro, angulo, (h, w))
         mancha = (rot == rotulo) if rotulo else np.zeros((h, w), bool)
         area = float(mancha.sum())
@@ -191,6 +207,7 @@ class MonitorAlvoQR:
             ys, xs = np.nonzero(mancha)
             cortada = xs.min() <= 1 or ys.min() <= 1 or xs.max() >= w - 2 or ys.max() >= h - 2
 
+        recem = self.molde is None
         if self.molde is None:
             razao = 1.0
             if area >= self.area_minima_px and not cortada and medido:
@@ -206,8 +223,16 @@ class MonitorAlvoQR:
             # QR borrado, mas a mancha e so o objeto: o centroide dela corrige a previsao
             centro = (np.array(self._centroide(mancha)) / self.px_por_metro
                       - _rot(angulo) @ self._offset_local)
-        if limpa and medido and not cortada:
-            self._aprender(mancha, centro, angulo, t)    # acompanha mudancas lentas
+        if limpa:
+            self._candidato = None
+        if (medido and not cortada and area >= self.area_minima_px
+                and not recem and self.molde is not None and 0.4 <= razao <= 1 + self.tol):
+            # Entra na media tambem a mancha MENOR que o molde: o que e do objeto
+            # aparece na maioria dos quadros e fica; o que entrou no molde por
+            # acaso (sombra/papel com o carrinho parado no inicio) some em ~20
+            # quadros. Mancha MAIOR fica de fora: pode ser o obstaculo encostado;
+            # um caco (< 40% do molde) tambem, para nao corroer o molde.
+            self._aprender(mancha, centro, angulo, t)
         if self.molde is not None and not limpa:
             self._talvez_reaprender(mancha, area, razao, cortada, medido, centro, angulo, t)
 
@@ -215,7 +240,9 @@ class MonitorAlvoQR:
             pegada = mancha
             self.estado = "aprendendo a forma"
         elif limpa:
-            pegada = mancha
+            # o molde (media) na pose do QR: contorno estavel, que anda rigido
+            # com o objeto, em vez da mancha crua deste quadro
+            pegada = self._molde_na_pose(centro, angulo, (h, w))
             self.estado = "livre"
         else:
             pegada = self._molde_na_pose(centro, angulo, (h, w))
@@ -238,10 +265,15 @@ class MonitorAlvoQR:
             obst = (m > 0) & ~tirar
             obst = cv2.morphologyEx(obst.astype(np.uint8), cv2.MORPH_OPEN, self._k_sobra)
             obst = self._sem_pequenos(obst)
+        obst = self._sem_sombra_propria(obst, pegada, getattr(resultado, "sombra", None))
 
         alvo = Forma(ID_ALVO, pegada.astype(bool), self._contornos(pegada), centro.copy(),
                      self.velocidade.copy(), rotulo="QR")
         bruto, obstaculo = self._risco(alvo, obst, t)
+        if not medido and not area:
+            # So previsao, sem nada detectado embaixo: nao da para afirmar risco
+            # novo (o alerta que ja existia continua pela retencao).
+            bruto, obstaculo = None, None
         riscos = self._reter(bruto, t)
         formas = [alvo]
         if riscos and obstaculo is not None:
@@ -268,16 +300,44 @@ class MonitorAlvoQR:
             return 0
         return int(np.bincount(regiao).argmax())
 
-    def _aprender(self, mancha, centro, angulo, t):
-        conts, _ = cv2.findContours(mancha.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # O molde e uma MEDIA das manchas no referencial do QR, nao a mancha do
+    # ultimo quadro. Antes, cada quadro limpo substituia o molde pela mancha crua
+    # daquele quadro, e o contorno do objeto "respirava" com o ruido: medido no
+    # carrinho de controle remoto, 160 a 330 cm2 de um quadro para outro (sombra
+    # do marcador, papel claro na borda do limiar, rodas). O objeto e rigido: no
+    # referencial do QR a forma dele e fixa, e o que nao e dele (sombra, que gira
+    # em relacao ao carrinho quando ele vira; ruido) some na media.
+    _MEIO_ACC_CM = 60.0               # o referencial cobre +-60 cm em volta do QR
+    _ALFA_MIN = 0.05                  # memoria de ~20 quadros depois de aquecido
+    _ALFA_REAPRENDER = 0.1            # forma mudou de verdade: converge em ~10 quadros
+
+    def _para_local(self, centro, angulo):
+        """Matriz afim: pixel da vista top-down -> pixel do referencial do QR."""
+        meio = self._MEIO_ACC_CM * self.px_por_cm
+        r_inv = _rot(-angulo)
+        c_px = np.asarray(centro) * self.px_por_metro
+        return np.hstack([r_inv, (meio - r_inv @ c_px)[:, None]]).astype(np.float32)
+
+    def _aprender(self, mancha, centro, angulo, t, do_zero=False, alfa=None):
+        lado = int(round(2 * self._MEIO_ACC_CM * self.px_por_cm))
+        local = cv2.warpAffine(mancha.astype(np.float32), self._para_local(centro, angulo),
+                               (lado, lado), flags=cv2.INTER_LINEAR)
+        primeira = self.molde is None
+        if do_zero or self._acc is None:
+            self._acc, self._n_acc = local, 1
+        else:
+            self._n_acc += 1
+            alfa = max(1.0 / self._n_acc, self._ALFA_MIN if alfa is None else alfa)
+            self._acc = (1 - alfa) * self._acc + alfa * local
+        forma = (self._acc >= 0.5).astype(np.uint8)
+        conts, _ = cv2.findContours(forma, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not conts:
             return
-        r_inv = _rot(-angulo)
-        primeira = self.molde is None
-        self.molde = [((c.reshape(-1, 2) / self.px_por_metro - centro) @ r_inv.T) for c in conts]
-        self.area_molde_px = float(mancha.sum())
-        self._offset_local = r_inv @ (np.array(self._centroide(mancha)) / self.px_por_metro - centro)
-        self._candidato = None
+        meio = self._MEIO_ACC_CM * self.px_por_cm
+        self.molde = [(c.reshape(-1, 2).astype(float) - meio) / self.px_por_metro for c in conts]
+        self.area_molde_px = float(forma.sum())
+        ys, xs = np.nonzero(forma)
+        self._offset_local = (np.array([xs.mean(), ys.mean()]) - meio) / self.px_por_metro
         if primeira:
             log.info("forma do objeto vigiado aprendida: %.0f cm2", self.area_molde_px / self.px_por_cm ** 2)
 
@@ -291,21 +351,26 @@ class MonitorAlvoQR:
             o obstaculo em que ele bateu -- nao vira molde.
         """
         if not medido or cortada or area < self.area_minima_px:
-            self._candidato = None
+            self._candidato, self._reaprendendo = None, False
             return
         menor = razao < 1 - self.tol
         maior = (razao > 1 + self.tol and self._alerta is None
                  and float(np.hypot(*self.velocidade)) >= self.v_min)
         if not (menor or maior):
-            self._candidato = None
+            self._candidato, self._reaprendendo = None, False
             return
-        if self._candidato is None or abs(area / self._candidato[0] - 1) > 0.1:
-            self._candidato = (area, t)
+        if self._candidato is None or abs(area / self._candidato[0] - 1) > 0.15:
+            self._candidato, self._reaprendendo = (area, t), False
             return
         if t - self._candidato[1] >= self.reaprender_s:
-            log.info("forma do objeto vigiado mudou (%.0f -> %.0f cm2): molde reaprendido",
-                     self.area_molde_px / self.px_por_cm ** 2, area / self.px_por_cm ** 2)
-            self._aprender(mancha, centro, angulo, t)
+            # Nao zera o molde: puxa a media para a forma nova (~10 quadros).
+            # Zerar fazia o contorno saltar entre dois tamanhos (com e sem a
+            # sombra do marcador) a cada vez que a mancha crua oscilava.
+            if not self._reaprendendo:
+                log.info("forma do objeto vigiado mudando (%.0f -> %.0f cm2): ajustando o molde",
+                         self.area_molde_px / self.px_por_cm ** 2, area / self.px_por_cm ** 2)
+            self._reaprendendo = True
+            self._aprender(mancha, centro, angulo, t, alfa=self._ALFA_REAPRENDER)
 
     def _molde_na_pose(self, centro, angulo, forma):
         img = np.zeros(forma, np.uint8)
@@ -326,6 +391,32 @@ class MonitorAlvoQR:
     def _contornos(mascara):
         conts, _ = cv2.findContours(mascara.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         return list(conts)
+
+    # Sombra lancada pelo proprio objeto (o cartao do marcador fica acima do
+    # carrinho): encosta nele com aresta nitida, o detector a devolve como
+    # objeto, e ela virava um "obstaculo" a 2 cm -- CONTATO falso com o carrinho
+    # parado no meio da area. Medido no carrinho de controle remoto: razao de
+    # luminosidade 0,84 e cor igual ao piso (da 1, db 5). Pedaco de obstaculo
+    # que ENCOSTA no objeto e e na maior parte essa assinatura sai. Obstaculo
+    # claro (caixa branca), de outra cor ou bem escuro nao tem a assinatura; e
+    # um cinza da cor do piso so seria descartado enquanto encostado -- antes
+    # disso ja esta separado e o risco de aproximacao foi dado.
+    _FRACAO_SOMBRA = 0.5
+    _PREVISAO_MAX_S = 0.15
+
+    def _sem_sombra_propria(self, obst, pegada, sombra):
+        if sombra is None or not obst.any() or not pegada.any():
+            return obst
+        perto = cv2.dilate(pegada.astype(np.uint8), self._k_perto) > 0
+        n, rot = cv2.connectedComponents(obst.astype(np.uint8), connectivity=8)
+        if n <= 1:
+            return obst
+        total = np.bincount(rot.ravel(), minlength=n)
+        sombreado = np.bincount(rot[sombra], minlength=n)
+        encosta = np.bincount(rot[perto], minlength=n) > 0
+        tirar = encosta & (sombreado >= self._FRACAO_SOMBRA * np.maximum(total, 1))
+        tirar[0] = False
+        return obst & ~tirar[rot]
 
     def _sem_pequenos(self, m):
         n, rot, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)

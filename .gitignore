@@ -25,8 +25,12 @@ htmlcov/
 # Generated runtime output
 **/dados/saidas/
 **/dados/base_topdown_anterior.png
+**/dados/recalibracao_*.png
 *.log
 
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Credenciais do Wi-Fi da ESP32 (modelo em wifi_config.exemplo.h)
+firmware/**/wifi_config.h

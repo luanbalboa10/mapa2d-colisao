@@ -133,10 +133,21 @@ def main():
         altura=cfg["camera"]["altura"],
         fps=cfg["camera"]["fps"],
         fps_minimo=cfg["camera"].get("fps_minimo", 0),
+        travar_imagem=cfg["camera"].get("travar_imagem", False),
+        arquivo_ajustes=cfg["arquivos"].get("ajustes_camera"), novo_travamento=True,
     )
     if not cam.iniciar():
         print("\nERRO: nao foi possivel abrir a camera.")
         return 1
+
+    # O objeto vigiado na area viraria "chao" na base: recusa a captura se o
+    # marcador estiver a vista (so no modo qrcode, que e quando ha marcador).
+    localizador = None
+    if str(cfg.get("colisao", {}).get("modo", "qrcode")).lower() == "qrcode":
+        from core.qrcode_alvo import LocalizadorQR
+        mk = cfg.get("marcador", {})
+        localizador = LocalizadorQR(area, **{k: mk[k] for k in
+                                             ("tipo", "texto", "aruco_id", "aruco_dicionario") if k in mk})
 
     print("\n" + "=" * 62)
     print("CAPTURA DA IMAGEM BASE")
@@ -163,6 +174,10 @@ def main():
             if tecla in (ord("q"), ord("Q"), 27):
                 print("Saindo sem salvar.")
                 return 0
+            if tecla == 32 and localizador is not None and localizador.marcador_na_area(frame):
+                print("O marcador do objeto vigiado esta na area: tire-o (e tudo mais) "
+                      "e tecle ESPACO de novo.")
+                continue
             if tecla == 32:  # ESPACO
                 print(f"Coletando {N_FRAMES} frames distintos para a mediana...")
                 base, relatorio = capturar_base_com_relatorio(cam, area)
