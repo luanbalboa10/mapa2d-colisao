@@ -173,7 +173,10 @@ def desenhar_riscos(img, rastros, riscos, px_por_metro, v_min_cm_s=5.0):
         if andando:
             fim = tuple(int(v) for v in np.round((r.centro_m + r.velocidade * 1.0) * px_por_metro))
             cv2.arrowedLine(saida, c, fim, (40, 40, 40), 2, cv2.LINE_AA, tipLength=0.2)
-        texto = f"#{r.id}" + (f" {r.rapidez_cm_s:.0f}cm/s" if andando else "")
+        rotulo = getattr(r, "rotulo", f"#{r.id}")
+        if rotulo is None:          # obstaculo do modo qrcode: so o contorno
+            continue
+        texto = rotulo + (f" {r.rapidez_cm_s:.0f}cm/s" if andando else "")
         (tw, th), _ = cv2.getTextSize(texto, FONTE, 0.5, 1)
         cv2.rectangle(saida, (c[0] - 2, c[1] - th - 4), (c[0] + tw + 2, c[1] + 4), (255, 255, 255), -1)
         cv2.putText(saida, texto, c, FONTE, 0.5, (20, 20, 20), 1, cv2.LINE_AA)
@@ -194,6 +197,37 @@ def desenhar_riscos(img, rastros, riscos, px_por_metro, v_min_cm_s=5.0):
         cv2.rectangle(saida, (x - 3, y - th - 4), (x + tw + 3, y + 5), cor, -1)
         cv2.putText(saida, texto, (x, y), FONTE, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
     return saida
+
+
+COR_ALVO = (40, 160, 40)          # verde: o objeto vigiado (o do QR code)
+
+
+def desenhar_alvo(img, alvo, pose):
+    """
+    Modo qrcode, no painel 2: o objeto vigiado pintado de verde (a forma usada
+    no calculo -- a mancha, ou o molde quando ele esta encostado em algo) e o
+    quadrado do QR com uma marca no lado de cima do codigo.
+    """
+    if alvo is not None and alvo.contornos:
+        camada = img.copy()
+        cv2.drawContours(camada, alvo.contornos, -1, COR_ALVO, cv2.FILLED, lineType=cv2.LINE_AA)
+        cv2.addWeighted(camada, 0.45, img, 0.55, 0, dst=img)
+        cv2.drawContours(img, alvo.contornos, -1, COR_ALVO, 2, lineType=cv2.LINE_AA)
+    if pose is not None:
+        q = np.round(pose.cantos_px).astype(np.int32)
+        cv2.polylines(img, [q.reshape(-1, 1, 2)], True, (0, 90, 0), 2, cv2.LINE_AA)
+        cv2.line(img, tuple(int(v) for v in q[0]), tuple(int(v) for v in q[1]), (0, 220, 255), 3, cv2.LINE_AA)
+    return img
+
+
+def desenhar_marcador_camera(img, pose, altura_frame):
+    """No painel 1 (camera, ja reduzida): o contorno do QR achado."""
+    if pose is None:
+        return img
+    k = img.shape[0] / float(altura_frame)
+    q = np.round(pose.cantos_frame * k).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(img, [q], True, (0, 255, 0), 2, cv2.LINE_AA)
+    return img
 
 
 def desenhar_topdown(topdown, resultado, mostrar_contornos=True, mostrar_caixas=True):
