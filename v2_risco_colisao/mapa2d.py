@@ -1,18 +1,29 @@
 #!/usr/bin/env python3
 """
-PASSO 3 - Mapa 2D de ocupacao em tempo real.
+PASSO 3 - Mapa 2D de ocupacao e risco de colisao em tempo real.
 
-Ciclo: captura -> retificacao top-down -> diferenca contra a base -> grade de celulas.
+Ciclo: captura -> retificacao top-down -> diferenca contra a base -> grade de celulas
+       -> risco de colisao -> alarme na ESP32.
+
+Risco de colisao (colisao.modo no config.yaml):
+  qrcode  so o objeto com o QR code em cima e vigiado, contra todas as outras
+          formas detectadas (core/colisao_qr.py). Padrao.
+  todos   cada par de objetos detectados (core/colisao.py, metodo anterior).
 
 Teclas:
   Q / ESC  sair
   B        recapturar a base ao vivo (area precisa estar vazia)
+  V        conferir se a base ainda corresponde ao que a camera ve
   G        liga/desliga as linhas da grade
   M        alterna entre mascara limpa e mascara crua (diagnostico de limiar)
+  A        silencia/reativa o alarme da ESP32 (o painel continua mostrando o risco)
+  R        reaprende a forma do objeto do QR (modo qrcode)
   + / -    ajusta o limiar de cor (menos/mais sensivel)
   S        salva screenshot do painel e a matriz de ocupacao em CSV
 """
 
+import copy
+import inspect
 import logging
 import os
 import sys
@@ -25,9 +36,14 @@ import numpy as np
 import yaml
 
 from capturar_base import capturar_base
+from core.alerta_esp32 import AlertaESP32
 from core.camera import Camera, na_bateria
+from core.colisao import MonitorColisao, celulas_em_risco
+from core.colisao_qr import MonitorAlvoQR
 from core.ocupacao import DetectorOcupacao, conferir_base
-from core.render import desenhar_formas, desenhar_mapa, montar_painel
+from core.qrcode_alvo import LocalizadorQR
+from core.render import (desenhar_alvo, desenhar_formas, desenhar_mapa, desenhar_marcador_camera,
+                         desenhar_riscos, montar_painel)
 from core.roi import AreaReferencia
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -78,6 +94,12 @@ def escala_para_caber(painel, escala_cfg, tela):
     return min(1.0, (largura - 20) / painel.shape[1], (altura - 50) / painel.shape[0])
 
 
+def so_parametros_de(cls, d):
+    """Do dicionario do config, so as chaves que o construtor de `cls` aceita."""
+    aceitos = inspect.signature(cls).parameters
+    return {k: v for k, v in d.items() if k in aceitos}
+
+
 def salvar_saida(pasta, painel, resultado):
     os.makedirs(pasta, exist_ok=True)
     carimbo = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -99,19 +121,25 @@ class Processador(threading.Thread):
     lento dos dois. Da para paralelizar de verdade em Python aqui porque o numpy e
     o OpenCV soltam o GIL nas operacoes pesadas.
 
-    So esta thread mexe no detector (inclusive a recaptura de base pela tecla B),
-    para nao haver duas threads alterando o mesmo estado.
+    So esta thread mexe no detector e no monitor de colisao (inclusive a
+    recaptura de base pela tecla B), para nao haver duas threads alterando o
+    mesmo estado. O alarme da ESP32 tambem sai daqui, logo apos a deteccao: nao
+    depende da tela e tem a menor latencia possivel.
     """
 
-    def __init__(self, cam, area, detector, caminho_base):
+    def __init__(self, cam, area, detector, caminho_base, monitor=None, alerta=None,
+                 localizador=None):
         super().__init__(name="Deteccao", daemon=True)
         self.cam, self.area, self.detector = cam, area, detector
+        self.monitor, self.alerta = monitor, alerta
+        self.localizador = localizador      # modo qrcode: acha o marcador no frame
         self.caminho_base = caminho_base
         self._lock = threading.Lock()
         self._pronto = None
         self._seq = 0
         self.rodando = True
         self.pedir_base = False
+        self.pedir_molde = False
         self.erro = None
 
     def run(self):
@@ -124,21 +152,47 @@ class Processador(threading.Thread):
                     self.detector.atualizar_base(capturar_base(self.cam, self.area, verbose=False))
                     cv2.imwrite(self.caminho_base, self.detector.base)
                     print(f"Base atualizada e salva em {self.caminho_base}.")
+                    if self.monitor is not None:
+                        self.monitor.limpar()   # rastros da base antiga nao valem mais
+                if self.pedir_molde:
+                    self.pedir_molde = False
+                    if isinstance(self.monitor, MonitorAlvoQR):
+                        self.monitor.reaprender()
+                        print("Forma do objeto do QR sera reaprendida (deixe-o sozinho, sem encostar em nada).")
 
                 # So quadro NOVO: a deteccao anda no ritmo da camera
                 frame, novo = self.cam.ler_novo(numero, timeout=0.5)
                 if frame is None:
                     continue
                 numero = novo
+                t_quadro = time.monotonic()
 
                 t0 = time.perf_counter()
                 topdown = self.area.aplicar(frame)
                 resultado = self.detector.detectar(topdown)
+
+                rastros, riscos, destaque, pose = [], [], None, None
+                if self.localizador is not None:
+                    pose = self.localizador.localizar(frame, t_quadro)
+                    rastros, riscos = self.monitor.atualizar(resultado, pose, t_quadro)
+                elif self.monitor is not None:
+                    rastros, riscos = self.monitor.atualizar(resultado, t_quadro)
+                if self.monitor is not None:
+                    # Copias rasas: a tela desenha enquanto esta thread ja altera os
+                    # originais no quadro seguinte.
+                    rastros = [copy.copy(r) for r in rastros]
+                    riscos = [copy.copy(k) for k in riscos]
+                    if riscos:
+                        destaque = celulas_em_risco(rastros, riscos, self.detector.celula_px)
                 ms = (time.perf_counter() - t0) * 1000
+
+                if self.alerta is not None:
+                    self.alerta.enviar(riscos[0].nivel if riscos else None)
 
                 with self._lock:
                     self._seq += 1
-                    self._pronto = (self._seq, numero, frame, topdown, resultado, ms)
+                    self._pronto = (self._seq, numero, frame, topdown, resultado, ms,
+                                    rastros, riscos, destaque, pose)
         except Exception as e:  # nao deixa a thread morrer calada
             self.erro = e
             log.exception("Falha na thread de deteccao")
@@ -263,15 +317,51 @@ def main():
     detector.curar_fantasmas_frames = int(round(
         float(d.get("curar_fantasmas_s", 2.0)) * max(cam.fps_real or 0.0, 1.0)))
 
+    # 4. Risco de colisao e alarme fisico ----------------------------------
+    c = cfg.get("colisao", {})
+    modo = str(c.get("modo", "qrcode")).lower()
+    monitor, localizador = None, None
+    if c.get("habilitado", True):
+        if modo == "qrcode":
+            mk = cfg.get("marcador", {})
+            localizador = LocalizadorQR(area, perda_s=max(1.0, float(c.get("perda_rastro_s", 0.5))),
+                                        **so_parametros_de(LocalizadorQR, mk))
+            monitor = MonitorAlvoQR(px_por_metro=area.px_por_metro,
+                                    **so_parametros_de(MonitorAlvoQR, c))
+        elif modo == "todos":
+            monitor = MonitorColisao(px_por_metro=area.px_por_metro,
+                                     **so_parametros_de(MonitorColisao, c))
+        else:
+            print(f"\nERRO: colisao.modo invalido: {modo!r} (use qrcode ou todos)")
+            cam.parar()
+            return 1
+    v_min_cm_s = float(c.get("velocidade_minima_cm_s", 5.0))
+
+    e = cfg.get("esp32", {})
+    alerta = None
+    if e.get("habilitado", True):
+        alerta = AlertaESP32(porta=e.get("porta", "auto"), baud=e.get("baud", 115200),
+                             reenvio_s=e.get("reenvio_s", 0.3))
+        alerta.conectar()   # se falhar, tenta de novo sozinho durante a execucao
+
     n_lin = area.altura_px // detector.celula_px
     n_col = area.largura_px // detector.celula_px
     area_celula_m2 = (cfg["grade"]["celula_cm"] / 100.0) ** 2
 
     print("\n" + "=" * 62)
-    print("MAPA 2D DE OCUPACAO - EM EXECUCAO")
+    print("MAPA 2D DE OCUPACAO E RISCO DE COLISAO - EM EXECUCAO")
     print(f"  Area ...: {area.largura_m:.2f} m x {area.altura_m:.2f} m")
     print(f"  Grade ..: {n_lin} x {n_col} celulas de {cfg['grade']['celula_cm']:.0f} cm")
-    print("  Teclas .: Q sair | B nova base | V conferir base | G grade | M mascara | +/- | S")
+    if localizador is not None:
+        alvo_txt = (f"ArUco id {localizador.aruco_id if localizador.aruco_id >= 0 else 'qualquer'}"
+                    if localizador.tipo == "aruco"
+                    else f"QR '{localizador.texto}'" if localizador.texto else "qualquer QR code")
+        print(f"  Colisao : objeto do marcador ({alvo_txt}) contra as outras formas")
+    else:
+        print(f"  Colisao : {'todos os pares de objetos' if monitor else 'desligada'}")
+    print(f"  ESP32 ..: {alerta.porta if alerta and alerta.conectado else 'nao conectada'}")
+    print("  Teclas .: Q sair | B nova base | V conferir base | G grade | M mascara"
+          " | A silenciar | R reaprender forma | +/- | S")
     print("=" * 62 + "\n")
 
     estado = {"grade": True, "mascara": False}
@@ -288,7 +378,8 @@ def main():
         log.warning("Notebook na BATERIA: o processamento fica ~2,5x mais lento. "
                     "Para tempo real, ligue na tomada.")
 
-    proc = Processador(cam, area, detector, caminho_base)
+    proc = Processador(cam, area, detector, caminho_base, monitor=monitor, alerta=alerta,
+                       localizador=localizador)
     proc.start()
 
     # Tres taxas, nao uma. Ja escondeu, por horas, uma camera presa em 3 FPS atras
@@ -307,10 +398,15 @@ def main():
             print(("OK: " if c["ok"] else "ATENCAO: ") + c["mensagem"])
         elif tecla in (ord("b"), ord("B")):
             proc.pedir_base = True
+        elif tecla in (ord("r"), ord("R")) and localizador is not None:
+            proc.pedir_molde = True
         elif tecla in (ord("g"), ord("G")):
             estado["grade"] = not estado["grade"]
         elif tecla in (ord("m"), ord("M")):
             estado["mascara"] = not estado["mascara"]
+        elif tecla in (ord("a"), ord("A")) and alerta is not None:
+            alerta.silenciado = not alerta.silenciado
+            print("Alarme da ESP32 " + ("SILENCIADO" if alerta.silenciado else "reativado"))
         elif tecla in (ord("+"), ord("=")):
             detector.limiar_cor += 1.0
             print(f"limiar_cor = {detector.limiar_cor:.1f} (menos sensivel)")
@@ -335,7 +431,7 @@ def main():
                     break
                 continue
 
-            seq, numero, frame, topdown, resultado, ms = pronto
+            seq, numero, frame, topdown, resultado, ms, rastros, riscos, destaque, pose = pronto
             agora = time.time()
             dt = max(agora - t_ant, 1e-3)
             if ultimo_num is not None:
@@ -355,31 +451,67 @@ def main():
                 else desenhar_formas(resultado, area.px_por_metro,
                                      cfg["grade"]["celula_cm"], estado["grade"])
             )
+            if localizador is not None:
+                desenhar_alvo(vista_topdown, rastros[0] if rastros else None, pose)
+            if monitor is not None:
+                desenhar_riscos(vista_topdown, rastros, riscos, area.px_por_metro, v_min_cm_s)
             mapa = desenhar_mapa(resultado, largura_m=area.largura_m, altura_m=area.altura_m,
-                                 lado_celula_px=40, mostrar_grade=estado["grade"])
+                                 lado_celula_px=40, mostrar_grade=estado["grade"],
+                                 destaque=destaque)
+
+            # Faixa de alerta sempre presente (cinza sem risco): se ela so
+            # aparecesse no alerta, o painel cresceria e sairia da tela.
+            faixa_alerta = None
+            if monitor is not None:
+                if riscos:
+                    pior = riscos[0]
+                    faixa_alerta = (pior.descrever()
+                                    + (f"  (+{len(riscos) - 1} outro(s))" if len(riscos) > 1 else ""),
+                                    pior.nivel)
+                elif localizador is not None and not rastros:
+                    faixa_alerta = ("Objeto do QR nao encontrado: deixe-o PARADO e visivel para a camera "
+                                    "travar nele", None)
+                elif localizador is not None:
+                    faixa_alerta = (f"Sem risco de colisao  (objeto do QR: {monitor.estado})", None)
+                else:
+                    faixa_alerta = ("Sem risco de colisao", None)
+
+            if alerta is None:
+                esp = ""
+            elif not alerta.conectado:
+                esp = " | ESP32 desconectada"
+            else:
+                esp = f" | ESP32 {alerta.porta}" + (" SILENCIADA" if alerta.silenciado else "")
 
             aviso = "  << CAMERA LENTA" if fps["cam"] < cam.fps_minimo else ""
             if bateria and (fps["det"] < 15 or aviso):
                 aviso += "  << NA BATERIA: ligue na tomada"
-            hud = (f"cam {fps['cam']:4.1f}{aviso} | deteccao {fps['det']:4.1f} | tela {fps['tela']:4.1f} FPS"
+            qr = ""
+            if localizador is not None:
+                qr = (f" | QR {'ok' if pose is not None else '--'} {localizador.ms:.0f}ms"
+                      + (f" {pose.lado_cm:.0f}cm" if pose is not None else ""))
+            hud = (f"cam {fps['cam']:4.1f}{aviso} | deteccao {fps['det']:4.1f} | tela {fps['tela']:4.1f} FPS{qr}"
                    f" | celulas {ocupadas}/{resultado.total_celulas}"
                    f" | area {area_ocupada:.2f} m2 | objetos {len(resultado.caixas_orientadas)}"
                    f" | limiar_cor {detector.limiar_cor:.1f}"
                    f"{' | MASCARA CRUA' if estado['mascara'] else ''}"
-                   f"{f' | base corrigida {detector.curas}x' if detector.curas else ''}")
+                   f"{f' | base corrigida {detector.curas}x' if detector.curas else ''}"
+                   f"{esp}")
 
             if altura_render is None:
                 # 1a vez: monta no tamanho nominal so para medir e achar a escala
-                teste = montar_painel(area.desenhar_contorno(frame, altura=altura_painel),
-                                      vista_topdown, mapa, altura=altura_painel, hud=hud)
+                teste = montar_painel(desenhar_marcador_camera(area.desenhar_contorno(frame, altura=altura_painel), pose, frame.shape[0]),
+                                      vista_topdown, mapa, altura=altura_painel, hud=hud,
+                                      alerta=faixa_alerta)
                 escala = escala_para_caber(teste, escala_cfg, tela)
                 altura_render = max(120, int(altura_painel * escala))
                 log.info("Painel %dx%d, tela util %s -> escala %.2f (vistas com %d px).",
                          teste.shape[1], teste.shape[0], tela, escala, altura_render)
 
             # Monta JA no tamanho da tela: reduzir o painel pronto custava 4 ms
-            painel = montar_painel(area.desenhar_contorno(frame, altura=altura_render),
-                                   vista_topdown, mapa, altura=altura_render, hud=hud)
+            painel = montar_painel(desenhar_marcador_camera(area.desenhar_contorno(frame, altura=altura_render), pose, frame.shape[0]),
+                                   vista_topdown, mapa, altura=altura_render, hud=hud,
+                                   alerta=faixa_alerta)
 
             primeira_vez = cv2.getWindowProperty(nome_janela, cv2.WND_PROP_VISIBLE) < 1
             cv2.imshow(nome_janela, painel)
@@ -400,6 +532,8 @@ def main():
     finally:
         proc.rodando = False
         proc.join(timeout=2.0)
+        if alerta is not None:
+            alerta.fechar()
         cam.parar()
         cv2.destroyAllWindows()
         if detector.curas:

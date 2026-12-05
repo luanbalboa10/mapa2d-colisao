@@ -1,13 +1,19 @@
 # Mapa 2D de Ocupação e Risco de Colisão
 
 Projeto acadêmico de visão computacional para detectar objetos em uma área monitorada
-por uma câmera fixa e representá-los em um mapa 2D de ocupação. O projeto também explora
-o cálculo de risco de colisão entre objetos em movimento.
+por uma câmera fixa e representá-los em um mapa 2D de ocupação. O projeto também calcula
+o risco de colisão entre objetos em movimento e aciona um alarme físico numa ESP32.
 
-> **Estado atual:** a versão 1 é a referência estável para detecção de ocupação. A versão
-> 2 contém um protótipo de análise de risco, mas essa análise ainda não está conectada ao
-> aplicativo principal. Executar `mapa2d.py` na versão 2 mostra o mapa de ocupação, sem
-> os alertas de colisão.
+> **Estado atual:** a versão 1 é a referência estável para detecção de ocupação. Na
+> versão 2, o monitor de risco de colisão está ligado ao `mapa2d.py`: o painel mostra os
+> objetos rastreados, as velocidades e os alertas, e uma ESP32-S3 ligada pela USB toca o
+> alarme. A integração foi testada com objetos sintéticos sobre a base real; **ainda falta
+> validar com objetos reais em movimento na câmera**.
+
+```text
+câmera USB ──► PC (Python/OpenCV) ──serial USB──► ESP32-S3 ──► buzzer + LEDs
+               detecção, rastreio, risco            alarme físico
+```
 
 ## Visão geral
 
@@ -27,15 +33,19 @@ equipe. Uma câmera ou posição diferente exige nova calibração e captura de 
 - Detecção de ocupação com tratamento de sombras, variações de iluminação e ruído.
 - Representação da área como grade de células de 10 cm.
 - Salvamento do painel e da matriz de ocupação para análise.
-- Na versão 2, protótipo de rastreamento de objetos e cálculo de folga, aproximação e
-  tempo estimado até o contato.
+- Na versão 2, o objeto vigiado é identificado por um QR code colado em cima dele: o
+  sistema acompanha o movimento dele e calcula folga, aproximação e tempo estimado até o
+  contato com qualquer outra forma detectada, com alertas MÉDIO, ALTO e CONTATO no painel.
+- Alarme físico numa ESP32-S3 (buzzer, LED e LED RGB) que avisa também quando o
+  computador para de monitorar.
 
 ## Versões
 
 | Pasta | Estado | Conteúdo |
 |---|---|---|
 | [`v1_mapa_ocupacao/`](v1_mapa_ocupacao/) | Estável/congelada | Mapa 2D de ocupação em tempo real. |
-| [`v2_risco_colisao/`](v2_risco_colisao/) | Em desenvolvimento | Código da versão 1 e protótipo de risco em `core/colisao.py`; integração com a interface ainda pendente. |
+| [`v2_risco_colisao/`](v2_risco_colisao/) | Em desenvolvimento | Ocupação da v1 + risco de colisão integrado ao painel + envio do alarme para a ESP32. |
+| [`firmware/`](firmware/) | Em desenvolvimento | Firmware de alarme da ESP32-S3 e sketches de teste do hardware. |
 
 Cada versão possui seus próprios arquivos de dependências (`requirements.txt`), código,
 configuração e dados de calibração. Os detalhes técnicos existentes estão nos
@@ -48,6 +58,8 @@ configuração e dados de calibração. Os detalhes técnicos existentes estão 
 mapa2d-colisao-projeto/
 ├── README.md
 ├── .gitignore
+├── docs/                     # Relatório do projeto
+├── firmware/                 # Sketches da ESP32-S3 (alarme e testes de hardware)
 ├── v1_mapa_ocupacao/
 │   ├── core/                 # Câmera, detecção de ocupação, renderização e ROI
 │   ├── dados/                # Calibração e imagens de referência do teste
@@ -55,9 +67,9 @@ mapa2d-colisao-projeto/
 │   ├── config.yaml           # Parâmetros da versão
 │   └── requirements.txt
 └── v2_risco_colisao/
-    ├── core/                 # Código da versão 1 e protótipo de colisão
+    ├── core/                 # Código da v1 + colisão (colisao.py) + alarme (alerta_esp32.py)
     ├── dados/                # Calibração e imagens de referência do teste
-    ├── mapa2d.py             # Aplicativo principal (ocupação)
+    ├── mapa2d.py             # Aplicativo principal (ocupação + risco + alarme)
     ├── config.yaml           # Parâmetros da versão
     └── requirements.txt
 ```
@@ -67,6 +79,8 @@ mapa2d-colisao-projeto/
 - Python 3.11 ou superior.
 - Câmera compatível com OpenCV.
 - Acesso à interface gráfica para as janelas de calibração e visualização.
+- Opcional, para o alarme físico: ESP32-S3 com o firmware
+  [`firmware/alerta_colisao`](firmware/), ligada pela porta COM.
 
 As dependências Python estão listadas separadamente em cada pasta de versão.
 
@@ -79,7 +93,7 @@ No PowerShell:
 
 ```powershell
 cd .\v1_mapa_ocupacao
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
@@ -120,6 +134,7 @@ foto preparada. Consulte o README da versão escolhida para as instruções deta
 | `V` | Conferir o alinhamento da base com a câmera |
 | `G` | Mostrar ou ocultar as linhas da grade |
 | `M` | Alternar a visualização da máscara de detecção |
+| `R` | Reaprender a forma do objeto do QR code (v2) |
 | `+` / `-` | Ajustar o limiar de cor |
 | `S` | Salvar o painel e a matriz de ocupação |
 
@@ -146,9 +161,9 @@ outra câmera ou montagem deve gerar os próprios arquivos.
 
 ## Próximo passo técnico
 
-Conectar `MonitorColisao` do módulo `v2_risco_colisao/core/colisao.py` ao processamento
-em `mapa2d.py` e apresentar os riscos com as funções de renderização já existentes.
-Até essa integração ser implementada e validada, a versão 2 não deve ser descrita como um
+Validar o risco de colisão com objetos reais em movimento na câmera: medir se os tempos
+até o contato e as folgas estimadas batem com o real, e ajustar os limiares da seção
+`colisao` do `config.yaml`. Até essa validação, a versão 2 não deve ser descrita como um
 detector de colisões operacional.
 
 ## Licença
