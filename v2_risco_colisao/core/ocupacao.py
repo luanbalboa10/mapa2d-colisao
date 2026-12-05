@@ -33,6 +33,9 @@ class ResultadoOcupacao:
     contornos: list = field(default_factory=list)        # poligonos precisos dos objetos
     caixas_orientadas: list = field(default_factory=list)  # (box_pts, (cx,cy), (w,h), angulo)
     fantasma: np.ndarray = None             # regioes onde a BASE esta desatualizada (nao contam)
+    sombra: np.ndarray = None               # assinatura FROUXA de sombra (mais escuro, mesma cor),
+                                            # antes da regra da aresta: para quem sabe que um
+                                            # objeto conhecido lanca sombra (ver colisao_qr)
 
     @property
     def celulas_ocupadas(self):
@@ -68,7 +71,9 @@ class DetectorOcupacao:
         detectar_fantasmas=True,
         curar_fantasmas_frames=60,
         retencao_frames=6,
+        tolerancia_alinhamento_px=2,
     ):
+        self.tolerancia_px = int(tolerancia_alinhamento_px)
         self.px_por_metro = float(px_por_metro)
         self.celula_cm = float(celula_cm)
         self.fracao_minima = float(fracao_minima)
@@ -208,6 +213,17 @@ class DetectorOcupacao:
         lab = cv2.cvtColor(base_suave, cv2.COLOR_BGR2LAB).astype(np.float32)
         self._base_L, self._base_a, self._base_b = cv2.split(lab)
         self._base_grad = self._gradiente(base_suave)
+        # Faixa da base na vizinhanca de +-tolerancia_px: o ao vivo so "difere" se
+        # sair do minimo..maximo da base em volta. Uma linha fina e forte (rejunte,
+        # pe da parede) que andou 1-2 px com a camera continua dentro da faixa; um
+        # objeto real difere da vizinhanca inteira.
+        if self.tolerancia_px > 0:
+            k = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * self.tolerancia_px + 1,) * 2)
+            self._faixa = {nome: (cv2.erode(c, k), cv2.dilate(c, k)) for nome, c in
+                           (("L", self._base_L), ("a", self._base_a), ("b", self._base_b),
+                            ("g", self._base_grad))}
+        else:
+            self._faixa = None
         self._modelo_piso()
 
     def _modelo_piso(self):
@@ -285,8 +301,9 @@ class DetectorOcupacao:
         L, a, b = self._compensar(L, a, b)
 
         # 1. Evidencias separadas -------------------------------------------
-        d_cor = cv2.magnitude(a - self._base_a, b - self._base_b)
-        d_lum = np.abs(L - self._base_L)
+        d_cor = cv2.magnitude(self._fora_da_faixa(a, "a", self._base_a),
+                              self._fora_da_faixa(b, "b", self._base_b))
+        d_lum = self._fora_da_faixa(L, "L", self._base_L)
 
         # Luz local (faixas de lampada, reflexos): a correcao local so pode
         # REDUZIR a diferenca, nunca cria-la. O campo de luz e suave; numa borda
@@ -295,12 +312,19 @@ class DetectorOcupacao:
         # o vazamento some (pequeno no global) e objeto real fica (grande nos dois).
         if self._janela_luz_px:
             L_local = L / self._campo_de_luz(L, a, b)
-            d_lum = np.minimum(d_lum, np.abs(L_local - self._base_L))
+            d_lum = np.minimum(d_lum, self._fora_da_faixa(L_local, "L", self._base_L))
 
         score = np.maximum(d_cor / self.limiar_cor, d_lum / self.limiar_lum)
 
         g_vivo = self._gradiente(vivo_suave)
-        d_grad = np.abs(g_vivo - self._base_grad)
+        if self._faixa is not None:
+            # aresta nova: mais forte que qualquer aresta da base em volta; aresta
+            # que sumiu: a base tinha, e o ao vivo nao tem em nenhum lugar perto
+            k = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * self.tolerancia_px + 1,) * 2)
+            d_grad = np.maximum(g_vivo - self._faixa["g"][1],
+                                self._base_grad - cv2.dilate(g_vivo, k)).clip(min=0)
+        else:
+            d_grad = np.abs(g_vivo - self._base_grad)
         if self.peso_gradiente > 0:
             score = np.maximum(score, self.peso_gradiente * (d_grad / self.limiar_gradiente))
 
@@ -326,6 +350,10 @@ class DetectorOcupacao:
         # regiao com assinatura de sombra mas CERCADA de aresta nitida e objeto
         # neutro -- caixa branca, palete cinza. Sem isto a regra simetrica acima
         # apagava a caixa branca (91% -> 3% detectada) e o A4 branco (100% -> 0%).
+        # Sombra do proprio objeto vigiado encosta nele com aresta nitida e volta
+        # a ser objeto aqui; quem conhece o objeto filtra com esta assinatura.
+        sombra_frouxa = ((d_cor <= 1.5 * self.limiar_cor) & (razao >= self.razao_sombra_min)
+                         & (razao <= 0.98))
         e_sombra = self._devolver_objetos_neutros(e_sombra, d_grad)
 
         forte = (score >= 1.0) & ~e_sombra
@@ -378,7 +406,15 @@ class DetectorOcupacao:
             contornos=contornos,
             caixas_orientadas=caixas,
             fantasma=fantasma,
+            sombra=sombra_frouxa,
         )
+
+    def _fora_da_faixa(self, vivo, nome, base):
+        """|vivo - base|, ou o quanto o vivo sai da faixa da base na vizinhanca."""
+        if self._faixa is None:
+            return np.abs(vivo - base)
+        lo, hi = self._faixa[nome]
+        return np.maximum(lo - vivo, vivo - hi).clip(min=0)
 
     def _compensar(self, L, a, b):
         """

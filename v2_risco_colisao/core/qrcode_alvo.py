@@ -23,6 +23,16 @@ O que o movimento estraga e a LEITURA do conteudo, nao a localizacao. Entao:
 
 Para comparacao, um ArUco 4x4 de 15 cm: 32/32 ate com 8 px de borrao, ~2 ms.
 Se o QR se perder demais em movimento, use `marcador.tipo: aruco`.
+
+ArUco NA CAMERA REAL (carrinho de controle remoto, marcador de 8,8 cm, imagem
+suave pelo ganho alto, 752 quadros gravados): com os parametros padrao do
+OpenCV o marcador era achado em so 27% dos quadros -- inclusive parado, de um
+quadro para o outro. Metade das falhas era a LEITURA dos bits (imagem suave) e
+metade o CONTORNO (marcador girado ~30-45 graus, borda serrilhada). Com a
+leitura e os limiares ajustados (_PARAMETROS_ARUCO): 74%. Nos quadros que ainda
+falham, o quadrado preto do marcador ja visto e RASTREADO pela forma, sem ler
+os bits (_rastrear_quadrado): 88%, com erro mediano de 3,7 px no frame contra a
+leitura real.
 """
 
 import logging
@@ -45,11 +55,26 @@ class PoseQR:
     angulo: float                # rad: direcao TL -> TR do marcador na vista top-down
     lado_cm: float               # lado medido (conferencia do tamanho impresso)
     texto: str                   # conteudo do QR / id do ArUco com que o rastro travou
+    lido: bool = True            # False: achado so pela forma (rastreio), sem ler os bits
+
+
+# Ajustados na camera real (ver docstring do modulo): leitura tolerante dos bits
+# (o 4x4_50 tem distancia de Hamming grande; medido 1 id errado em 752 quadros)
+# e mais janelas de limiar adaptativo para achar o contorno do marcador girado.
+_PARAMETROS_ARUCO = dict(
+    errorCorrectionRate=1.0,
+    perspectiveRemovePixelPerCell=8,
+    perspectiveRemoveIgnoredMarginPerCell=0.3,
+    adaptiveThreshWinSizeMin=5,
+    adaptiveThreshWinSizeMax=45,
+    adaptiveThreshWinSizeStep=4,
+    adaptiveThreshConstant=5,
+)
 
 
 class LocalizadorQR:
     def __init__(self, area, tipo="qrcode", texto="", aruco_id=-1, aruco_dicionario="4X4_50",
-                 busca_local=2.5, varredura_s=0.2, perda_s=1.0):
+                 busca_local=2.5, varredura_s=0.2, perda_s=1.0, rastreio_s=2.0):
         self.area = area
         self.tipo = str(tipo).lower()
         self.texto = str(texto or "")
@@ -57,10 +82,15 @@ class LocalizadorQR:
         self.busca_local = float(busca_local)
         self.varredura_s = float(varredura_s)
         self.perda_s = float(perda_s)
+        self.rastreio_s = float(rastreio_s)   # rastreio pela forma vale ate isso apos uma leitura
+        self._t_leitura = -1e9
 
         if self.tipo == "aruco":
             dic = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, f"DICT_{aruco_dicionario}"))
-            self._aruco = cv2.aruco.ArucoDetector(dic, cv2.aruco.DetectorParameters())
+            parametros = cv2.aruco.DetectorParameters()
+            for nome, valor in _PARAMETROS_ARUCO.items():
+                setattr(parametros, nome, valor)
+            self._aruco = cv2.aruco.ArucoDetector(dic, parametros)
         elif self.tipo == "qrcode":
             # O detector baseado em ArUco (OpenCV >= 4.8) localiza QR menor e mais
             # borrado, e ~3x mais rapido que o classico.
@@ -104,6 +134,10 @@ class LocalizadorQR:
             cinza, (ox, oy) = self._recorte(frame, (x0, y0, x1, y1))
             if cinza is not None:
                 cands = self._candidatos(cinza, ler=False)
+                if self.tipo == "aruco":
+                    # o ArUco ja vem decodificado: confere o id tambem aqui. Sem
+                    # isto a grade do ralo, lida como outro id, puxava a pose
+                    cands = [c for c in cands if self._confere(c[1])]
                 if cands:
                     ref = cf.mean(axis=0) - (ox, oy)
                     cands.sort(key=lambda c: float(np.hypot(*(c[0].mean(axis=0) - ref))))
@@ -123,10 +157,84 @@ class LocalizadorQR:
                         if self._ultima is None:
                             log.info("marcador '%s' encontrado (lado %.1f cm)", texto, pose.lado_cm)
                         break
+        # Leitura falhou: rastreia o quadrado preto ja visto, pela forma
+        if (pose is None and self.tipo == "aruco" and self._ultima is not None
+                and t - self._t_leitura <= self.rastreio_s):
+            cinza = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            cantos = self._rastrear_quadrado(cinza, self._ultima.cantos_frame)
+            if cantos is not None:
+                pose = self._para_topdown(cantos, self._ultima.texto)
+                if pose is not None:
+                    pose.lido = False
         if pose is not None:
             self._ultima, self._t_ultima = pose, t
+            if pose.lido:
+                self._t_leitura = t
         self.ms = (time.perf_counter() - t0) * 1000
         return pose
+
+    @staticmethod
+    def _rastrear_quadrado(cinza, cantos_ant, folga=1.5):
+        """
+        Acha o quadrado preto do marcador perto de onde ele estava, sem ler os
+        bits: componente escuro (Otsu) com a area do anterior (+-30%), quase
+        quadrado e cheio. Devolve os cantos na MESMA ordem dos anteriores (o giro
+        entre quadros e pequeno), ou None. Recusa giro > 25 graus e salto maior
+        que o lado: ai e outra coisa escura (roda, carro), nao o marcador.
+        """
+        c = cantos_ant.mean(axis=0)
+        lado = float(np.mean(np.linalg.norm(cantos_ant - np.roll(cantos_ant, -1, axis=0), axis=1)))
+        r = lado * folga + lado / 2
+        h, w = cinza.shape[:2]
+        x0, y0 = int(max(c[0] - r, 0)), int(max(c[1] - r, 0))
+        x1, y1 = int(min(c[0] + r, w)), int(min(c[1] + r, h))
+        if x1 - x0 < 16 or y1 - y0 < 16:
+            return None
+        rec = cv2.GaussianBlur(cinza[y0:y1, x0:x1], (3, 3), 0)
+        _, b = cv2.threshold(rec, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        conts, _ = cv2.findContours(b, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        melhor = None
+        for ct in conts:
+            a = cv2.contourArea(ct)
+            if not 0.7 * lado ** 2 < a < 1.35 * lado ** 2:
+                continue
+            (cx, cy), (rw, rh), _ = cv2.minAreaRect(ct)
+            if min(rw, rh) / max(rw, rh) < 0.8 or a / (rw * rh) < 0.85:
+                continue
+            # 4 vertices e convexo: o ralo redondo (escuro, do mesmo tamanho)
+            # passava nos testes acima e o rastreio "pulava" para ele
+            poli = cv2.approxPolyDP(ct, 0.04 * cv2.arcLength(ct, True), True)
+            if len(poli) != 4 or not cv2.isContourConvex(poli):
+                continue
+            d = float(np.hypot(cx + x0 - c[0], cy + y0 - c[1]))
+            if d <= lado and (melhor is None or d < melhor[0]):
+                melhor = (d, ct)
+        if melhor is None:
+            return None
+        caixa = cv2.boxPoints(cv2.minAreaRect(melhor[1])) + (x0, y0)
+        desl = caixa.mean(axis=0) - c
+        cantos = min((np.roll(caixa, k, axis=0) for k in range(4)),
+                     key=lambda cx: float(np.linalg.norm(cx - desl - cantos_ant, axis=1).sum()))
+        giro = lambda q: np.arctan2(*(q[1] - q[0])[::-1])
+        dgiro = abs((giro(cantos) - giro(cantos_ant) + np.pi) % (2 * np.pi) - np.pi)
+        if np.degrees(dgiro) > 25:
+            return None
+        return cantos.astype(np.float32)
+
+    def marcador_na_area(self, frame):
+        """
+        O marcador do objeto vigiado aparece na area neste quadro? Busca na area
+        inteira, sem mexer no rastreamento. Usado para recusar a captura da base
+        com o objeto dentro: ele ficaria gravado como "chao" e deixaria de ser
+        detectado justamente no lugar onde estava.
+        """
+        cinza, (ox, oy) = self._recorte(frame, self._roi_area)
+        if cinza is None:
+            return False
+        for pts, texto in self._candidatos(cinza, ler=True):
+            if self._confere(texto) and self._para_topdown(pts + (ox, oy), texto) is not None:
+                return True
+        return False
 
     # -- interno ------------------------------------------------------------
 

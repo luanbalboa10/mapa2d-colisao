@@ -36,7 +36,7 @@ import numpy as np
 import yaml
 
 from capturar_base import capturar_base
-from core.alerta_esp32 import AlertaESP32
+from core.alerta_esp32 import criar_alerta
 from core.camera import Camera, na_bateria
 from core.colisao import MonitorColisao, celulas_em_risco
 from core.colisao_qr import MonitorAlvoQR
@@ -44,7 +44,7 @@ from core.ocupacao import DetectorOcupacao, conferir_base
 from core.qrcode_alvo import LocalizadorQR
 from core.render import (desenhar_alvo, desenhar_formas, desenhar_mapa, desenhar_marcador_camera,
                          desenhar_riscos, montar_painel)
-from core.roi import AreaReferencia
+from core.roi import AlinhadorBase, AreaReferencia
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("mapa2d")
@@ -128,9 +128,10 @@ class Processador(threading.Thread):
     """
 
     def __init__(self, cam, area, detector, caminho_base, monitor=None, alerta=None,
-                 localizador=None):
+                 localizador=None, alinhador=None):
         super().__init__(name="Deteccao", daemon=True)
         self.cam, self.area, self.detector = cam, area, detector
+        self.alinhador = alinhador          # compensa a camera que escorrega
         self.monitor, self.alerta = monitor, alerta
         self.localizador = localizador      # modo qrcode: acha o marcador no frame
         self.caminho_base = caminho_base
@@ -148,8 +149,16 @@ class Processador(threading.Thread):
             while self.rodando:
                 if self.pedir_base:
                     self.pedir_base = False
+                    agora = self.cam.ler()
+                    if (self.localizador is not None and agora is not None
+                            and self.localizador.marcador_na_area(agora)):
+                        print("BASE NAO RECAPTURADA: o marcador do objeto vigiado esta na area. "
+                              "Tire o objeto (e tudo mais) da area e tecle B de novo.")
+                        continue
                     print("Recapturando a base (deixe a area vazia)...")
                     self.detector.atualizar_base(capturar_base(self.cam, self.area, verbose=False))
+                    if self.alinhador is not None:
+                        self.alinhador.definir_base(self.detector.base)
                     cv2.imwrite(self.caminho_base, self.detector.base)
                     print(f"Base atualizada e salva em {self.caminho_base}.")
                     if self.monitor is not None:
@@ -169,6 +178,8 @@ class Processador(threading.Thread):
 
                 t0 = time.perf_counter()
                 topdown = self.area.aplicar(frame)
+                if self.alinhador is not None and self.alinhador.atualizar(topdown, t_quadro):
+                    topdown = self.area.aplicar(frame)   # ja com a correcao nova
                 resultado = self.detector.detectar(topdown)
 
                 rastros, riscos, destaque, pose = [], [], None, None
@@ -256,6 +267,7 @@ def main():
         limiar_fraco=d.get("limiar_fraco", 0.5),
         sombra_simetrica=d.get("sombra_simetrica", True),
         detectar_fantasmas=d.get("detectar_fantasmas", True),
+        tolerancia_alinhamento_px=d.get("tolerancia_alinhamento_px", 2),
     )
 
     # 3. Camera ------------------------------------------------------------
@@ -265,6 +277,8 @@ def main():
         altura=cfg["camera"]["altura"],
         fps=cfg["camera"]["fps"],
         fps_minimo=cfg["camera"].get("fps_minimo", 0),
+        travar_imagem=cfg["camera"].get("travar_imagem", False),
+        arquivo_ajustes=cfg["arquivos"].get("ajustes_camera"),
     )
     if not cam.iniciar():
         print("")
@@ -300,6 +314,15 @@ def main():
     # 3c. A base ainda corresponde ao que a camera ve? --------------------
     time.sleep(1.0)  # deixa a auto-exposicao assentar antes de medir
     _frame0 = cam.ler()
+    alinhador = None
+    if d.get("alinhar_camera", True):
+        alinhador = AlinhadorBase(area, base)
+        if _frame0 is not None:
+            for _ in range(3):   # converge ja na abertura
+                alinhador.atualizar(area.aplicar(_frame0), 0.0, forcar=True)
+            if np.hypot(*area.deslocamento_px) >= 1.0:
+                log.info("Camera fora da posicao da base em %.1f cm: compensado.",
+                         np.hypot(*area.deslocamento_px) / area.px_por_metro * 100)
     if _frame0 is not None:
         _conf = conferir_base(base, area.aplicar(_frame0), area.px_por_metro)
         if _conf["ok"]:
@@ -337,11 +360,8 @@ def main():
             return 1
     v_min_cm_s = float(c.get("velocidade_minima_cm_s", 5.0))
 
-    e = cfg.get("esp32", {})
-    alerta = None
-    if e.get("habilitado", True):
-        alerta = AlertaESP32(porta=e.get("porta", "auto"), baud=e.get("baud", 115200),
-                             reenvio_s=e.get("reenvio_s", 0.3))
+    alerta = criar_alerta(cfg.get("esp32"))
+    if alerta is not None:
         alerta.conectar()   # se falhar, tenta de novo sozinho durante a execucao
 
     n_lin = area.altura_px // detector.celula_px
@@ -379,7 +399,7 @@ def main():
                     "Para tempo real, ligue na tomada.")
 
     proc = Processador(cam, area, detector, caminho_base, monitor=monitor, alerta=alerta,
-                       localizador=localizador)
+                       localizador=localizador, alinhador=alinhador)
     proc.start()
 
     # Tres taxas, nao uma. Ja escondeu, por horas, uma camera presa em 3 FPS atras

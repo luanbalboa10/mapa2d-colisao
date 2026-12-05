@@ -14,7 +14,7 @@ LEDs) numa ESP32 ligada ao computador pela USB. (O método anterior, risco entre
 pares de objetos, continua disponível com `colisao.modo: todos`.)
 
 ```text
-câmera USB ──► PC (Python/OpenCV) ──serial USB──► ESP32-S3 ──► buzzer + LED + LED RGB
+câmera USB ──► PC (Python/OpenCV) ──Wi-Fi (UDP) ou USB──► ESP32-S3 ──► buzzer + LED + LED RGB
                detecção, rastreio, risco            só traduz o nível em som e luz
 ```
 
@@ -58,6 +58,21 @@ Se estiver torta, tecle `R` e refaça.
 
 Gera `dados/calibracao.json`.
 
+Se a câmera sair um pouco do lugar depois (o `mapa2d.py` avisa "a câmera saiu X cm da
+posição da base"), refaça a calibração sem cliques, pelas linhas do rejunte do piso:
+
+```bash
+python recalibrar_pelo_rejunte.py     # acha o rejunte perto da calibração atual; ENTER salva
+```
+
+A geometria do piso (133,5 x 83 cm, pisos de 44,5 cm) fica no topo do script. Depois,
+recapture a base.
+
+A câmera abre com **exposição, ganho e balanço de branco travados** (`camera.travar_imagem`),
+num brilho fixo: no automático ela reajusta a imagem inteira quando a luz varia ou algo
+entra na cena, e o chão todo passa a diferir da base. Se a luz do local mudar muito
+(anoitecer, lâmpada acesa), reabra o programa e recapture a base.
+
 ### 2. Capturar a imagem base
 
 Com a área **completamente vazia**:
@@ -94,14 +109,17 @@ quadrilátero amarelo coincidir com o verde e o erro ficar verde (≤ 4 px).
 
 ### 3. Preparar o alarme na ESP32 (opcional)
 
-Grave o firmware [`firmware/alerta_colisao`](../firmware/alerta_colisao/) na ESP32-S3 e
-ligue a placa pela porta **COM**. Teste o alarme sem câmera, passando por todos os níveis:
+Grave o firmware [`firmware/alerta_colisao`](../firmware/alerta_colisao/) na ESP32-S3
+(preencha antes o `wifi_config.h`: veja o [README do firmware](../firmware/README.md#wi-fi)).
+Com `esp32.transporte: wifi` no `config.yaml`, a placa só precisa de alimentação e estar
+na mesma rede do PC. Teste o alarme sem câmera, passando por todos os níveis:
 
 ```powershell
-python -m core.alerta_esp32          # procura a placa sozinho; ou: python -m core.alerta_esp32 COM18
+python -m core.alerta_esp32 wifi                # acha a placa na rede; ou: ... wifi 192.168.0.50
+python -m core.alerta_esp32                     # pelo cabo: procura a porta; ou: ... COM18
 ```
 
-Feche o Monitor Serial do Arduino IDE antes: ele ocupa a porta. Sem a placa, o sistema
+Pelo cabo, feche o Monitor Serial do Arduino IDE antes: ele ocupa a porta. Sem a placa, o sistema
 funciona normalmente, só sem o alarme físico, e tenta reconectar a cada 3 s.
 
 ### 3b. Preparar o QR code do objeto vigiado
@@ -226,7 +244,8 @@ que se juntam e se partem (troca de identidade, velocidade fantasma).
 
 ### Comunicação com a ESP32
 
-Serial USB a 115200 baud, uma linha por mensagem: `N0` (sem risco), `N1` (médio), `N2`
+Serial USB a 115200 baud (padrão, `esp32.transporte: serial`: ~2,5 ms de ida e volta) ou
+UDP na porta 4210 pelo Wi-Fi (`transporte: wifi`). Uma mensagem por linha/pacote: `N0` (sem risco), `N1` (médio), `N2`
 (alto), `N3` (contato). O PC envia na hora em que o nível muda e repete a cada `reenvio_s`
 (0,3 s). Esse reenvio serve de sinal de vida: sem ele por 2 s, a placa silencia e pisca
 azul, para que "programa fechado" ou "detecção travada" não se pareça com "sem risco".
@@ -511,7 +530,7 @@ v2_risco_colisao/
 │   ├── qrcode_alvo.py    # acha o QR (ou ArUco) no frame e dá a pose na vista top-down
 │   ├── colisao_qr.py     # risco do objeto do QR contra as outras formas (modo qrcode)
 │   ├── colisao.py        # rastreamento e risco por par de objetos (modo todos)
-│   ├── alerta_esp32.py   # envia o nível de risco para a ESP32 pela serial
+│   ├── alerta_esp32.py   # envia o nível de risco para a ESP32 (Wi-Fi ou serial)
 │   └── render.py         # painéis, desenho do mapa 2D e dos riscos
 └── dados/
     ├── calibracao.json   # gerado no passo 1

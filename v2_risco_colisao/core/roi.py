@@ -53,6 +53,30 @@ class AreaReferencia:
 
         self.M = cv2.getPerspectiveTransform(self.cantos_px, destino)
         self.M_inversa = np.linalg.inv(self.M)
+        self._M_calibrada = self.M.copy()
+        self._cantos_calibrados = self.cantos_px.copy()
+        self.correcao = np.eye(3)            # correcao da camera que escorregou (AlinhadorBase)
+        self.deslocamento_px = np.zeros(2)
+
+    def deslocar(self, dx, dy):
+        """Correcao so de translacao (dx, dy) px em relacao a calibracao."""
+        self.definir_correcao(np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1]], dtype=np.float64))
+
+    def definir_correcao(self, C):
+        """
+        Corrige uma camera que andou depois da calibracao: a vista top-down passa
+        a ser C @ (vista calibrada). Tudo que usa M (warp, marcador, desenho)
+        acompanha.
+        """
+        self.correcao = np.asarray(C, dtype=np.float64)
+        self.M = self.correcao @ self._M_calibrada
+        self.M_inversa = np.linalg.inv(self.M)
+        centro = np.float32([[[self.largura_px / 2, self.altura_px / 2]]])
+        self.deslocamento_px = (cv2.perspectiveTransform(centro, self.correcao)[0, 0]
+                                - centro[0, 0]).astype(float)
+        destino = np.float32([[0, 0], [self.largura_px - 1, 0],
+                              [self.largura_px - 1, self.altura_px - 1], [0, self.altura_px - 1]])
+        self.cantos_px = cv2.perspectiveTransform(destino[None], self.M_inversa)[0].astype(np.float32)
 
     # -- uso ----------------------------------------------------------------
 
@@ -136,6 +160,7 @@ class AreaReferencia:
             "altura_px": self.altura_px,
             "resolucao_frame": list(self.resolucao_frame) if self.resolucao_frame else None,
             "matriz_homografia": self.M.tolist(),
+            "cantos_calibrados_px": self._cantos_calibrados.tolist(),
         }
 
     def salvar(self, caminho):
@@ -174,3 +199,76 @@ def ordenar_cantos(pontos):
         pts[np.argmax(soma)],  # BR
         pts[np.argmax(dif)],   # BL
     ], dtype=np.float32)
+
+
+class AlinhadorBase:
+    """
+    Mantem a vista ao vivo alinhada com a base quando a camera escorrega.
+
+    Medido neste suporte: depois de firmada, a camera ainda desceu ~7 px na vista
+    top-down (1,8 cm) em poucos minutos. A base fica deslocada da imagem ao vivo e
+    toda linha forte vira "diferenca": o pe da parede acendia a fileira de cima
+    inteira e o rejunte aparecia na mascara. Recapturar a base resolve so ate o
+    proximo escorregao.
+
+    A cada `intervalo_s` mede, por correlacao de fase entre as BORDAS (Sobel) da
+    base e do quadro ao vivo, quanto o ao vivo esta deslocado, e corrige a
+    homografia da area. As bordas sao o rejunte, que cobre a area toda; um
+    carrinho ou uma caixa sao pouca coisa perto dele, e uma medicao fraca
+    (resposta baixa, ex.: pessoa sobre a area) e ignorada. Medido: residuo de
+    0,1 px na media da area; o que sobra de giro (1-2 px nos cantos) a tolerancia
+    de alinhamento do detector absorve. (Uma correcao afim por regioes foi
+    testada e saiu pior: cada regiao mede com ~1 px de ruido.)
+    """
+
+    def __init__(self, area, base_topdown, intervalo_s=1.0, max_cm=8.0,
+                 resposta_min=0.08, minimo_px=0.3):
+        self.area = area
+        self.intervalo_s = float(intervalo_s)
+        self.max_px = float(max_cm) * area.px_por_metro / 100.0
+        self.resposta_min = float(resposta_min)
+        self.minimo_px = float(minimo_px)
+        self._t = -1e9
+        self.ultima_resposta = 0.0
+        self.definir_base(base_topdown)
+
+    @staticmethod
+    def _bordas(img):
+        cinza = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        cinza = cv2.GaussianBlur(cinza, (3, 3), 0).astype(np.float32)
+        gx = cv2.Sobel(cinza, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(cinza, cv2.CV_32F, 0, 1, ksize=3)
+        return cv2.magnitude(gx, gy)
+
+    def definir_base(self, base_topdown):
+        """Chamar quando a base muda (tecla B)."""
+        self._base = self._bordas(base_topdown)
+        self._janela = cv2.createHanningWindow(self._base.shape[::-1], cv2.CV_32F)
+
+    def medir(self, topdown):
+        """(dx, dy, resposta): o ao vivo esta deslocado (dx, dy) px em relacao a base."""
+        (dx, dy), resp = cv2.phaseCorrelate(self._base, self._bordas(topdown), self._janela)
+        return dx, dy, resp
+
+    def atualizar(self, topdown, t, forcar=False):
+        """Chamar a cada quadro (barato fora do intervalo). True se corrigiu."""
+        if not forcar and t - self._t < self.intervalo_s:
+            return False
+        self._t = t
+        dx, dy, resp = self.medir(topdown)
+        self.ultima_resposta = resp
+        if resp < self.resposta_min or np.hypot(dx, dy) < self.minimo_px:
+            return False
+        anterior = self.area.correcao.copy()
+        T = np.array([[1, 0, -dx], [0, 1, -dy], [0, 0, 1]], dtype=np.float64)
+        self.area.definir_correcao(T @ anterior)
+        total_cm = np.hypot(*self.area.deslocamento_px) / self.area.px_por_metro * 100
+        if total_cm > self.max_px / self.area.px_por_metro * 100:
+            log.warning("Camera parece ter andado %.1f cm: mais do que o alinhamento automatico "
+                        "corrige. Recalibre (python recalibrar_pelo_rejunte.py).", total_cm)
+            self.area.definir_correcao(anterior)
+            return False
+        if np.hypot(dx, dy) >= 1.0:
+            log.info("Camera escorregou: alinhamento com a base corrigido em %.1f px "
+                     "(correcao total %.1f cm).", np.hypot(dx, dy), total_cm)
+        return True
