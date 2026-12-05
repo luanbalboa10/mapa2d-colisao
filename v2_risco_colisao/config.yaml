@@ -13,6 +13,14 @@ camera:
                      # medida na abertura, nunca presumida: esta camera ja entregou
                      # 3 FPS a 1080p enquanto CAP_PROP_FPS reportava 0.0, e o mapa
                      # mostrava o mesmo quadro repetido parecendo estar funcionando.
+  travar_imagem: true  # trava exposicao, ganho e balanco de branco ao abrir a camera (o
+                       # automatico converge e os valores sao fixados com o mesmo brilho).
+                       # No automatico a camera reajusta a imagem INTEIRA quando a luz
+                       # varia ou algo entra na cena, e o chao todo difere da base.
+                       # Os valores sao achados na captura da base (capturar_base.py) e
+                       # gravados em arquivos.ajustes_camera; o mapa2d reaplica os mesmos,
+                       # para a imagem ao vivo sair igual a da base. Se a luz do lugar
+                       # mudar muito (anoitecer, lampada), rode capturar_base.py de novo.
 
 # 2. Area de referencia e grade do mapa 2D
 grade:
@@ -65,6 +73,14 @@ deteccao:
   compensacao_local_cm: 30.0  # janela da correcao de LUZ LOCAL (faixas de lampada, reflexos,
                               # luz de janela diferente da hora da base). 0 desliga.
                               # Menor corrige manchas menores; maior protege objetos grandes.
+  alinhar_camera: true    # compensa a camera que escorrega: a cada 1 s mede o deslocamento
+                          # da imagem em relacao a base pelo rejunte e corrige. Medido: o
+                          # suporte desceu 1,8 cm em minutos e o pe da parede acendia a
+                          # fileira de cima inteira (99% do tempo); com isto, 0%.
+  tolerancia_alinhamento_px: 2  # o ao vivo so difere se sair da faixa da base em +-N px (1 px
+                          # = 0,25 cm). Absorve o que sobra de giro da camera (1-2 px) nas
+                          # linhas finas do rejunte; objeto real difere da vizinhanca toda.
+                          # 0 = comparacao pixel a pixel (como antes).
   limiar_fraco: 0.5       # histerese espacial (como no Canny): pixel acima do limiar e
                           # semente; acima de limiar_fraco x limiar so entra se estiver
                           # ligado a uma semente. Recupera o MIOLO de objeto claro sobre
@@ -114,7 +130,7 @@ colisao:
                                # abaixo de contato_cm (senao o encosto nunca daria CONTATO).
   tolerancia_molde: 0.2        # mancha do QR com area ate +-20% do molde = so o objeto ("livre");
                                # maior = encostado em algo; menor = cortado pela borda/parcial
-  reaprender_s: 0.5            # area diferente do molde, estavel por isso e sem alerta: a forma
+  reaprender_s: 1.5            # area diferente do molde, estavel por isso e sem alerta: a forma
                                # mudou de verdade (carga colocada/retirada) e e reaprendida
 
 # 5b. Marcador do objeto vigiado (modo qrcode). Gere o QR com: python gerar_qrcode.py
@@ -129,6 +145,11 @@ marcador:
 # 6. Alarme fisico na ESP32 (firmware/alerta_colisao)
 esp32:
   habilitado: true
+  transporte: serial # serial (cabo USB, menor atraso: ~2 ms) ou wifi (UDP; placa cria a rede ALERTA_COLISAO)
+  # -- transporte wifi --
+  host: auto         # "auto" acha a placa na rede (broadcast/mDNS); ou fixe o IP, ex.: 192.168.0.50
+  porta_udp: 4210
+  # -- transporte serial --
   porta: auto        # "auto" procura a placa (CH343/CP210x/USB nativa); ou fixe, ex.: COM18
   baud: 115200
   reenvio_s: 0.3     # o nivel e reenviado nesse intervalo; sem isso por 2 s a placa pisca azul
@@ -143,5 +164,6 @@ exibicao:
 # 8. Caminhos dos arquivos gerados
 arquivos:
   calibracao: "dados/calibracao.json"
+  ajustes_camera: "dados/camera_ajustes.json"   # exposicao/ganho/wb travados na captura da base
   base: "dados/base_topdown.png"
   saidas: "dados/saidas"

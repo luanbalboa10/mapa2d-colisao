@@ -18,6 +18,7 @@ import threading
 import time
 
 import cv2
+import numpy as np
 
 log = logging.getLogger(__name__)
 
@@ -51,8 +52,20 @@ def na_bateria():
 
 class Camera:
     def __init__(self, indice=0, largura=1920, altura=1080, fps=30,
-                 fps_minimo=0.0, fourcc="MJPG"):
+                 fps_minimo=0.0, fourcc="MJPG", travar_imagem=False,
+                 arquivo_ajustes=None, novo_travamento=False):
+        """
+        travar_imagem: fixa exposicao, ganho e balanco de branco (ver travar_ajustes).
+        arquivo_ajustes: JSON onde ficam os valores travados. A captura da base
+            (novo_travamento=True) acha valores novos e grava; o resto reaplica os
+            gravados, para a imagem ao vivo sair IGUAL a da base. Sem arquivo
+            (ou sem os valores gravados), acha na hora.
+        """
         self.indice = indice
+        self.travar_imagem = bool(travar_imagem)
+        self.arquivo_ajustes = arquivo_ajustes
+        self.novo_travamento = bool(novo_travamento)
+        self.ajuste_travado = None   # dict com exposicao/ganho/wb fixados, se travou
         self.largura_pedida = largura
         self.altura_pedida = altura
         self.fps_pedido = fps
@@ -200,7 +213,153 @@ class Camera:
                 log.warning("(de preferencia USB 3.0), ou um cabo mais curto.")
             log.warning("=" * 58)
 
+        if self.travar_imagem:
+            self._travar_conforme_arquivo()
+
         return True
+
+    # -- exposicao e balanco de branco ---------------------------------------
+
+    def _media_quadros(self, duracao=0.0, descartar=12, usar=3):
+        """
+        Media BGR (subamostrada) depois de um ajuste. Conta QUADROS, nao tempo:
+        medido nesta camera, exposicao/ganho/balanco so aparecem na imagem
+        EXATAMENTE 10 quadros depois do set (antes disso vem o valor antigo, e
+        uma busca que le cedo demais se perde). Descarta `descartar` e faz a
+        media dos `usar` seguintes.
+        """
+        t0 = time.perf_counter()
+        amostras = []
+        lidos = 0
+        while lidos < descartar + usar or time.perf_counter() - t0 < duracao:
+            ok, f = self.cap.read()
+            if not ok:
+                if time.perf_counter() - t0 > 5:
+                    break
+                continue
+            lidos += 1
+            if lidos > descartar:
+                amostras.append(f[::8, ::8].reshape(-1, 3).mean(0))
+        return np.mean(amostras[-usar:], axis=0) if amostras else None
+
+    @staticmethod
+    def _brilho(bgr):
+        return float(bgr @ [0.114, 0.587, 0.299])
+
+    @staticmethod
+    def _tom(bgr):
+        """Razao azul/vermelho: o que o balanco de branco muda."""
+        return float(bgr[0] / max(bgr[2], 1.0))
+
+    def _travar_conforme_arquivo(self):
+        import json
+        import os
+        salvos = None
+        if self.arquivo_ajustes and not self.novo_travamento and os.path.exists(self.arquivo_ajustes):
+            try:
+                with open(self.arquivo_ajustes, encoding="utf-8") as f:
+                    salvos = json.load(f)
+            except (OSError, ValueError):
+                salvos = None
+        if salvos:
+            brilho = self.aplicar_ajustes(salvos)
+            if brilho < 0.6 * salvos.get("brilho", brilho) or brilho > 1.5 * salvos.get("brilho", brilho):
+                log.warning("A LUZ MUDOU MUITO desde a captura da base (brilho %.0f, era %.0f): "
+                            "recapture a base (python capturar_base.py).", brilho, salvos["brilho"])
+            return
+        ajustes = self.travar_ajustes()
+        if ajustes and self.arquivo_ajustes:
+            with open(self.arquivo_ajustes, "w", encoding="utf-8") as f:
+                json.dump(ajustes, f, indent=2)
+            log.info("Ajustes da camera salvos em %s.", self.arquivo_ajustes)
+
+    def aplicar_ajustes(self, ajustes):
+        """Fixa exposicao, ganho e balanco de branco num dict salvo por travar_ajustes."""
+        c = self.cap
+        c.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+        c.set(cv2.CAP_PROP_AUTO_WB, 0)
+        c.set(cv2.CAP_PROP_WB_TEMPERATURE, ajustes["wb_k"])
+        c.set(cv2.CAP_PROP_EXPOSURE, ajustes["exposicao"])
+        c.set(cv2.CAP_PROP_GAIN, ajustes["ganho"])
+        final = self._media_quadros()
+        self.ajuste_travado = dict(ajustes)
+        log.info("Imagem travada nos ajustes salvos: exposicao %d, ganho %d, %d K "
+                 "(brilho %.0f; na base era %.0f).", ajustes["exposicao"], ajustes["ganho"],
+                 ajustes["wb_k"], self._brilho(final), ajustes.get("brilho", 0))
+        return self._brilho(final)
+
+    def travar_ajustes(self, alvo_brilho=140.0, alvo_tom=0.92, exposicoes=(-5, -4, -3)):
+        """
+        Acha e TRAVA exposicao, ganho e balanco de branco manuais que deixam a
+        imagem com brilho medio `alvo_brilho` (0-255) e tom azul/vermelho
+        `alvo_tom` (0,92 = piso claro levemente quente, como a camera via de dia).
+
+        Por que: no automatico a camera reajusta o brilho e a cor da imagem INTEIRA
+        quando a luz varia (nuvem, sol mudando) ou quando algo escuro/claro entra
+        na cena. A deteccao compara cada quadro com a base: um reajuste global faz
+        o chao todo parecer diferente da base e acende celulas falsas.
+
+        O alvo e fixo, e nao "o que o automatico mostrava": no fim de tarde o
+        automatico desta camera estoura a imagem (brilho 235, azulado, rejunte
+        sumido). Prefere a exposicao mais curta que alcanca o brilho (menos borrao
+        de movimento). Devolve o dict dos ajustes; falha devolve None e a camera
+        volta ao automatico.
+        """
+        c = self.cap
+        try:
+            # 1. Balanco de branco (exposicao manual media: estourada, a cor satura)
+            c.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+            c.set(cv2.CAP_PROP_EXPOSURE, exposicoes[1])
+            c.set(cv2.CAP_PROP_GAIN, 100)
+            c.set(cv2.CAP_PROP_AUTO_WB, 0)
+            lo, hi = 2800.0, 6500.0
+            for _ in range(6):
+                meio = (lo + hi) / 2
+                c.set(cv2.CAP_PROP_WB_TEMPERATURE, meio)
+                tom = self._tom(self._media_quadros())
+                # temperatura MAIOR = a camera compensa luz azulada = imagem mais
+                # quente (tom menor). Medido: 2810 K deixou o piso azul (tom 1,5).
+                lo, hi = (meio, hi) if tom > alvo_tom else (lo, meio)
+            wb = int(round((lo + hi) / 2 / 10) * 10)
+            c.set(cv2.CAP_PROP_WB_TEMPERATURE, wb)
+
+            # 2. Exposicao + ganho: a exposicao mais curta que alcanca o brilho
+            escolha = None
+            for exp in exposicoes:
+                c.set(cv2.CAP_PROP_EXPOSURE, exp)
+                c.set(cv2.CAP_PROP_GAIN, 255)
+                if self._brilho(self._media_quadros()) < alvo_brilho * 0.97:
+                    continue                          # nem no ganho maximo chega
+                lo, hi = 0.0, 255.0
+                for _ in range(6):
+                    meio = (lo + hi) / 2
+                    c.set(cv2.CAP_PROP_GAIN, meio)
+                    b = self._brilho(self._media_quadros())
+                    lo, hi = (lo, meio) if b > alvo_brilho else (meio, hi)
+                escolha = (exp, int(round((lo + hi) / 2)))
+                break
+            if escolha is None:                       # cena escura: o mais claro possivel
+                escolha = (exposicoes[-1], 255)
+            c.set(cv2.CAP_PROP_EXPOSURE, escolha[0])
+            c.set(cv2.CAP_PROP_GAIN, escolha[1])
+
+            final = self._media_quadros()
+            self.ajuste_travado = {"exposicao": escolha[0], "ganho": escolha[1], "wb_k": wb,
+                                   "brilho": round(self._brilho(final), 1),
+                                   "tom": round(self._tom(final), 3)}
+            log.info("Imagem travada: exposicao %d, ganho %d, balanco de branco %d K "
+                     "(brilho %.0f, alvo %.0f; tom %.2f, alvo %.2f).", escolha[0], escolha[1],
+                     wb, self._brilho(final), alvo_brilho, self._tom(final), alvo_tom)
+            if self._brilho(final) < alvo_brilho * 0.8:
+                log.warning("POUCA LUZ: nem no maximo a imagem chega ao brilho alvo. "
+                            "Acenda uma luz sobre a area.")
+            return self.ajuste_travado
+        except Exception as e:
+            log.warning("Nao consegui travar a exposicao (%s): camera no automatico.", e)
+            c.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+            c.set(cv2.CAP_PROP_AUTO_WB, 1)
+            self.ajuste_travado = None
+            return None
 
     def iniciar(self):
         """Abre a camera (se preciso) e dispara a thread de leitura continua."""
