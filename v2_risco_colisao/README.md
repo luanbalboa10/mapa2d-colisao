@@ -1,4 +1,4 @@
-# Mapa 2D de Ocupação — Detector de Colisão Logístico
+# Mapa 2D de Ocupação e Risco de Colisão — v2
 
 Sistema de visão para portos e ambientes logísticos. Uma câmera USB fixa a **2,47 m do
 chão**, filmando a 90° (nadir), observa uma área de referência e produz em tempo real um
@@ -6,17 +6,30 @@ chão**, filmando a 90° (nadir), observa uma área de referência e produz em t
 cargas ou obstáculos.
 
 O princípio é comparativo: uma **imagem base do chão vazio** define o cenário limpo. Cada
-frame ao vivo é comparado contra ela, e a diferença vira a grade de ocupação — a fundação
-sobre a qual a predição de colisão será construída.
+frame ao vivo é comparado contra ela, e a diferença vira a grade de ocupação. Sobre essa
+grade, a v2 **acompanha o objeto que tem um QR code colado em cima** (o veículo vigiado),
+mede a velocidade dele pelo QR e calcula o **risco de ele bater em qualquer outra forma
+detectada**. O nível de risco aparece no painel e aciona um **alarme físico** (buzzer e
+LEDs) numa ESP32 ligada ao computador pela USB. (O método anterior, risco entre todos os
+pares de objetos, continua disponível com `colisao.modo: todos`.)
+
+```text
+câmera USB ──► PC (Python/OpenCV) ──serial USB──► ESP32-S3 ──► buzzer + LED + LED RGB
+               detecção, rastreio, risco            só traduz o nível em som e luz
+```
 
 ---
 
 ## Como usar
 
-Os três passos são executados **nesta ordem**, a partir da pasta do projeto:
+Os passos são executados **nesta ordem**, a partir desta pasta (`v2_risco_colisao`), com o
+ambiente virtual ativado:
 
-```bash
-cd C:\Users\Aluno\mapa2d-colisao
+```powershell
+cd .\v2_risco_colisao
+py -3.12 -m venv .venv            # só na primeira vez
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
 ### 0. Descobrir a câmera (só na primeira vez)
@@ -79,14 +92,44 @@ python alinhar_camera.py
 Ele sobrepõe a foto ao vídeo ao vivo e mede o desalinhamento: mova a câmera até o
 quadrilátero amarelo coincidir com o verde e o erro ficar verde (≤ 4 px).
 
-### 3. Rodar o mapa 2D em tempo real
+### 3. Preparar o alarme na ESP32 (opcional)
+
+Grave o firmware [`firmware/alerta_colisao`](../firmware/alerta_colisao/) na ESP32-S3 e
+ligue a placa pela porta **COM**. Teste o alarme sem câmera, passando por todos os níveis:
+
+```powershell
+python -m core.alerta_esp32          # procura a placa sozinho; ou: python -m core.alerta_esp32 COM18
+```
+
+Feche o Monitor Serial do Arduino IDE antes: ele ocupa a porta. Sem a placa, o sistema
+funciona normalmente, só sem o alarme físico, e tenta reconectar a cada 3 s.
+
+### 3b. Preparar o QR code do objeto vigiado
+
+```bash
+python gerar_qrcode.py                 # gera dados/qrcode_ALVO_15cm.png
+```
+
+Imprima em **tamanho real** (100%, sem "ajustar à página"), confira com uma régua que o
+código tem 15 cm de lado e cole-o **plano, virado para cima**, no topo do objeto. O texto
+do QR precisa ser igual a `marcador.texto` no `config.yaml` (padrão `ALVO`). Não use QR
+menor que ~12 cm: a 2,47 m a câmera vê ~5 px/cm, e cada módulo do QR precisa de ~3 px.
+
+### 4. Rodar o mapa 2D em tempo real
 
 ```bash
 python mapa2d.py
 ```
 
-Três vistas lado a lado: a câmera com a área marcada, a vista top-down retificada com os
-contornos dos objetos, e o mapa 2D de células.
+Três vistas lado a lado: a câmera com a área e o QR marcados, a vista top-down
+retificada (o objeto do QR em **verde**, com velocidade, seta e a linha até o obstáculo em
+risco), e o mapa 2D de células (células de objetos em risco ganham borda na cor do nível).
+Abaixo, uma faixa mostra o risco do momento — ou o estado do objeto vigiado, quando não há
+risco.
+
+Ao abrir, **deixe o objeto parado e visível** por um instante: o sistema só trava num QR
+cujo conteúdo conseguiu ler, e com o objeto em movimento a leitura falha (o borrão
+estraga a leitura, não a localização). Depois de travado, ele é acompanhado em movimento.
 
 | Tecla | Ação |
 |-------|------|
@@ -95,8 +138,98 @@ contornos dos objetos, e o mapa 2D de células.
 | `V` | conferir se a base ainda bate com o que a câmera vê |
 | `G` | liga/desliga as linhas da grade |
 | `M` | alterna entre máscara limpa e máscara crua (diagnóstico de limiar) |
+| `A` | silencia/reativa o alarme da ESP32 (o painel continua mostrando o risco) |
+| `R` | reaprende a forma do objeto do QR (deixe-o sozinho, sem encostar em nada) |
 | `+` / `-` | ajusta o limiar de cor (menos / mais sensível) |
 | `S` | salva o painel em PNG e a matriz de ocupação em CSV |
+
+---
+
+## Risco de colisão — objeto do QR code (`core/colisao_qr.py`)
+
+Só **um** objeto é vigiado: o que leva o QR code. Todas as outras formas detectadas são
+**obstáculos**. Isso resolve as três fraquezas de avaliar todos os pares de manchas:
+
+- **identidade**: o QR diz qual mancha é o veículo; não há troca de `#id` quando duas
+  manchas se juntam ou uma se parte;
+- **velocidade**: vem do centro do QR, um ponto impresso e rígido — não do contorno da
+  mancha, que cresce quando encosta em algo e encolhe quando sai pela borda da área;
+- **orientação**: os 4 cantos do QR dão o ângulo do veículo.
+
+A cada quadro:
+
+1. **Localizar o QR** (`core/qrcode_alvo.py`) no frame bruto da câmera (mais resolução que
+   a vista top-down) e levar os 4 cantos para a vista top-down pela homografia.
+2. **Forma do objeto (molde)**: a mancha que contém o QR é aprendida no referencial do
+   QR enquanto tem a área esperada. Quando o objeto encosta em algo, as duas manchas viram
+   uma; o molde, girado e levado para a posição atual do QR, separa o que é veículo do que
+   é obstáculo. Se a forma muda de modo estável sem haver alerta (carga colocada ou
+   retirada), o molde é reaprendido sozinho; a tecla `R` força.
+3. **Folga**: a menor distância entre o contorno do objeto e um obstáculo.
+4. **Tempo até o contato**: o contorno do objeto é empurrado ao longo da velocidade (sphere
+   tracing sobre a transformada de distância dos obstáculos) até encostar em algo. Vale
+   para qualquer formato: o obstáculo que está **na frente** conta, o que está **do lado**
+   (andando paralelo, mesmo rente) não.
+
+São avaliados dois candidatos e fica o pior: o obstáculo mais próximo e o obstáculo que a
+varredura atinge primeiro. Os obstáculos são tratados como **parados** (só o objeto do QR
+tem velocidade confiável).
+
+| Nível | Quando | Painel | ESP32 |
+|---|---|---|---|
+| Sem risco | objeto parado, se afastando, ou andando paralelo | faixa cinza | RGB verde, silêncio |
+| **MÉDIO** | contato em ≤ `tempo_medio_s` (3 s) ou folga ≤ 25 cm, se aproximando | laranja | RGB laranja, 1 bipe/s |
+| **ALTO** | contato em ≤ `tempo_alto_s` (1,5 s) ou folga ≤ 10 cm, se aproximando | vermelho | RGB vermelho, bipe rápido |
+| **CONTATO** | folga ≤ 3 cm depois de uma aproximação (mantido enquanto encostado) | magenta | RGB magenta, sirene contínua |
+| *Sem PC* | a placa ficou 2 s sem receber nada | — | RGB pisca **azul**, silêncio |
+
+Objeto do QR fora de vista por mais de `perda_rastro_s` (e sem mancha que permita
+seguir a forma): o alarme se cala e a faixa avisa "Objeto do QR não encontrado".
+
+### Localizar × ler o QR
+
+Medido numa cena sintética renderizada pela homografia real da calibração (QR de 15 cm,
+32 posições e ângulos, recorte em volta do QR):
+
+| | nítido | borrão 3 px | borrão 5 px | tempo |
+|---|---|---|---|---|
+| localizar o QR | 32/32 | 31/32 | 32/32 | ~4 ms |
+| ler o conteúdo | 27/32 | 16/32 | 0/32 | ~11 ms |
+| ArUco 4x4 de 15 cm (localizar + ler) | 32/32 | 32/32 | 32/32 (até 8 px) | ~2 ms |
+
+O movimento estraga a **leitura**, não a **localização**. Por isso: perdido, o sistema
+procura na área inteira (~30–50 ms, no máximo a cada `varredura_s`) e só trava num QR
+**lido** e com o texto certo; travado, só **localiza** numa janela em volta da última
+posição — a identidade vem da continuidade. Se o QR se perder demais em movimento, troque
+para um marcador ArUco (`marcador.tipo: aruco`, gere com `python gerar_qrcode.py --aruco 7
+--lado 12`): mesma lógica, muito mais robusto ao borrão.
+
+Testes sintéticos (carrinho de 30 x 22 cm com QR de 15 cm, uma caixa à frente e uma barra
+ao lado, base real):
+
+| Cenário | Resultado |
+|---|---|
+| 30 cm/s, de frente para a caixa | ALTO a 36 cm (contato previsto em 1,1 s; real 1,1 s), CONTATO no encosto, mantido |
+| 8 cm/s | MÉDIO (3,0 s) → ALTO (1,5 s) → CONTATO |
+| paralelo, a 3 cm da barra | nenhum alerta |
+| parado 0,5 s, depois 60 cm/s (borrão ~5 px) | QR acompanhado em 48/48 quadros; MÉDIO → ALTO → CONTATO |
+
+**Ainda falta validar com o objeto real na câmera** — em especial a taxa de leitura do QR
+impresso sob a iluminação do local.
+
+### Método anterior: todos os pares (`colisao.modo: todos`, `core/colisao.py`)
+
+O `MonitorColisao` agrupa fragmentos próximos, rastreia cada mancha (`#1`, `#2`...), mede a
+velocidade pelas bordas não cortadas e avalia o risco de **cada par** de objetos, com os
+mesmos níveis da tabela acima. Útil quando não há como marcar o veículo; sofre com manchas
+que se juntam e se partem (troca de identidade, velocidade fantasma).
+
+### Comunicação com a ESP32
+
+Serial USB a 115200 baud, uma linha por mensagem: `N0` (sem risco), `N1` (médio), `N2`
+(alto), `N3` (contato). O PC envia na hora em que o nível muda e repete a cada `reenvio_s`
+(0,3 s). Esse reenvio serve de sinal de vida: sem ele por 2 s, a placa silencia e pisca
+azul, para que "programa fechado" ou "detecção travada" não se pareça com "sem risco".
 
 ---
 
@@ -352,6 +485,9 @@ todo ele, ao custo de menos tolerância a ruído com a câmera real.
 | Contorno muito folgado | reduza `deteccao.desfoque` para `1` |
 | Quer margem de segurança | defina `margem_seguranca_cm` (dilata o contorno de propósito) |
 | Mapa grosseiro ou fino demais | mude `grade.celula_cm` (10 cm → 12x12 células numa área de 1,20 m) |
+| "Objeto do QR não encontrado" | deixe o objeto **parado**; confira o lado do QR (≥ 12 cm) e se `marcador.texto` é o texto do QR; reflexo de luz no papel atrapalha (papel fosco) |
+| HUD `QR --` muito frequente com o objeto andando | aumente `marcador.busca_local`, ou troque para `marcador.tipo: aruco` |
+| Alerta de CONTATO com o objeto sozinho | a forma aprendida está errada: tecle `R` com o objeto longe de tudo |
 
 Trocar `celula_cm` ou `px_por_metro` exige **recalibrar e recapturar a base**.
 
@@ -360,39 +496,30 @@ Trocar `celula_cm` ou `px_por_metro` exige **recalibrar e recapturar a base**.
 ## Estrutura
 
 ```
-mapa2d-colisao/
+v2_risco_colisao/
 ├── config.yaml           # único ponto de ajuste
 ├── calibrar_area.py      # PASSO 1
 ├── capturar_base.py      # PASSO 2
 ├── alinhar_camera.py     # guia para reposicionar a câmera na posição da foto base
 ├── base_da_imagem.py     # alternativa aos passos 1 e 2: calibra e gera a base a partir de uma foto
-├── mapa2d.py             # PASSO 3 — loop em tempo real
+├── gerar_qrcode.py       # gera o QR code (ou ArUco) do objeto vigiado, para imprimir
+├── mapa2d.py             # PASSO 4 — loop em tempo real (ocupação + risco + alarme)
 ├── core/
 │   ├── camera.py         # captura USB em thread, sem lag acumulado
 │   ├── roi.py            # homografia + warp top-down
 │   ├── ocupacao.py       # diferença base × vivo + grade de ocupação
-│   └── render.py         # painéis e desenho do mapa 2D
+│   ├── qrcode_alvo.py    # acha o QR (ou ArUco) no frame e dá a pose na vista top-down
+│   ├── colisao_qr.py     # risco do objeto do QR contra as outras formas (modo qrcode)
+│   ├── colisao.py        # rastreamento e risco por par de objetos (modo todos)
+│   ├── alerta_esp32.py   # envia o nível de risco para a ESP32 pela serial
+│   └── render.py         # painéis, desenho do mapa 2D e dos riscos
 └── dados/
     ├── calibracao.json   # gerado no passo 1
     ├── base_topdown.png  # gerado no passo 2
     └── saidas/           # screenshots e CSVs da tecla S
 ```
 
-## Saída para a próxima etapa
-
-`DetectorOcupacao.detectar()` devolve um `ResultadoOcupacao` com:
-
-- `.matriz` — grade `(n_lin, n_col)` uint8: 0 livre, 1 ocupada
-- `.fracoes` — fração ocupada de cada célula (float)
-- `.contornos` — polígonos precisos dos objetos
-- `.caixas_orientadas` — centro, dimensões em metros, ângulo e área de cada objeto
-- `.fantasma` — máscara das regiões onde a base está desatualizada (já fora da `.matriz`)
-
-A **caixa orientada** é o que vai revelar, na etapa de colisão, a carga que ultrapassa as
-margens do veículo: ela acompanha a rotação real, ao contrário de um bounding box alinhado
-aos eixos.
-
 ## Requisitos
 
-Python 3.11, OpenCV, NumPy, PyYAML — já instalados nesta máquina.
-Caso precise em outra: `pip install -r requirements.txt`
+Python 3.11 ou superior, OpenCV, NumPy, PyYAML e pyserial:
+`pip install -r requirements.txt`
