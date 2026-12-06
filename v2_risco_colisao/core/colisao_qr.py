@@ -102,6 +102,11 @@ class MonitorAlvoQR:
         reaprender_s=1.5,
         portao_cm=25.0,
         variacao_area_max=0.35,
+        velocidade_coleta_cm_s=10.0,
+        janela_coleta_s=1.0,
+        velocidade_carga_max_cm_s=25.0,
+        lado_coleta="marcador",
+        angulo_coleta_graus=60.0,
     ):
         self.px_por_metro = float(px_por_metro)
         self.px_por_cm = self.px_por_metro / 100.0
@@ -119,6 +124,11 @@ class MonitorAlvoQR:
         self.reaprender_s = float(reaprender_s)
         self.portao_obst_m = float(portao_cm) / 100.0
         self.variacao_area_max = float(variacao_area_max)
+        self.v_coleta = float(velocidade_coleta_cm_s) / 100.0
+        self.janela_coleta_s = float(janela_coleta_s)
+        self.v_carga_max = float(velocidade_carga_max_cm_s) / 100.0
+        self.lado_coleta = str(lado_coleta).lower()        # marcador | oposto | todos
+        self.cos_coleta = float(np.cos(np.radians(angulo_coleta_graus)))
 
         raio = max(1, int(round(float(raio_agrupar_cm) * self.px_por_cm)))
         self._k_agrupar = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * raio + 1,) * 2)
@@ -151,6 +161,11 @@ class MonitorAlvoQR:
         self._alerta = None           # (RiscoQR, instante)
         self._obst = []               # obstaculos rastreados (para a velocidade deles)
         self.estado = "procurando QR"
+        self.coletando = False        # encostado numa carga pelo lado de coleta, devagar
+        self._coleta_ativa = False    # trava: coleta comecou e ainda estao encostados
+        self._colisao_ativa = False   # trava: houve CONTATO e ainda estao encostados
+        self._coleta_quadro = self._contato_quadro = False
+        self.v_media = None           # m/s, deslocamento medio em janela_coleta_s
 
     def reaprender(self):
         """Joga o molde fora: a forma e aprendida de novo no proximo quadro limpo."""
@@ -196,6 +211,7 @@ class MonitorAlvoQR:
             self.velocidade = np.zeros(2)
             self.historico.clear()
             self.estado = "QR nao encontrado"
+            self.coletando = False
             return [], []
 
         # 2. mancha do objeto -------------------------------------------------
@@ -255,6 +271,7 @@ class MonitorAlvoQR:
             self.visto_em = t
             self.historico.append((t, centro.copy()))
             self.velocidade = self._velocidade(t)
+        self.v_media = self._velocidade_media(t)
 
         # 4. obstaculos ------------------------------------------------------
         if limpa or self.molde is None:
@@ -274,7 +291,29 @@ class MonitorAlvoQR:
             # So previsao, sem nada detectado embaixo: nao da para afirmar risco
             # novo (o alerta que ja existia continua pela retencao).
             bruto, obstaculo = None, None
+        if not medido and self._coleta_ativa:
+            # Marcador sumiu no meio da coleta: a pose e so previsao, e 1 cm de
+            # erro ja faz o proprio veiculo parecer um obstaculo encostado do outro
+            # lado (CONTATO falso, medido na simulacao). Segura a coleta ate ele voltar.
+            bruto, obstaculo = None, None
+            self._coleta_quadro = self._contato_quadro = True
+        # travas: batida segue colisao, coleta segue coleta, ate desencostarem
+        if bruto is not None and bruto.nivel == "contato":
+            self._colisao_ativa = True
+        if not self._contato_quadro:
+            self._colisao_ativa = False
+        if not self._coleta_quadro:
+            self._coleta_ativa = False
+        elif not self._coleta_ativa:
+            self._coleta_ativa = True
+            if bruto is None:
+                self._alerta = None   # coleta reconhecida: o alarme retido cala na hora
+            log.info("COLETA DE CARGA: encostou devagar (%.0f cm/s em %.1f s) pelo lado de coleta",
+                     (self.v_media or 0.0) * 100, self.janela_coleta_s)
         riscos = self._reter(bruto, t)
+        self.coletando = self._coleta_ativa and not riscos
+        if self.coletando:
+            self.estado = "COLETA DE CARGA"
         formas = [alvo]
         if riscos and obstaculo is not None:
             formas.append(obstaculo)
@@ -497,6 +536,7 @@ class MonitorAlvoQR:
           - aproximacao: velocidade relativa na linha dos pontos mais proximos.
         Fica o pior obstaculo.
         """
+        self._coleta_quadro = self._contato_quadro = False
         n, rot, stats, cents = cv2.connectedComponentsWithStats(obst.astype(np.uint8), connectivity=8)
         vel_obst = self._rastrear_obstaculos(n, stats, cents, t)
         if n <= 1 or not alvo.mascara.any():
@@ -563,6 +603,13 @@ class MonitorAlvoQR:
                         break
                     s += max(float(d[j]) - contato_px, 0.5)
 
+            encostado = folga_cm <= self.contato_cm
+            self._contato_quadro |= encostado
+            if self._e_coleta(pa, v_obst, folga_cm):
+                if encostado:
+                    self._coleta_quadro = True
+                continue
+
             normal = pb - pa
             if not np.any(normal):
                 normal = v if rapidez > 0 else np.array([1.0, 0.0])
@@ -583,6 +630,55 @@ class MonitorAlvoQR:
         risco = RiscoQR(ID_ALVO, lab, nivel, folga_cm, aprox * 100.0, tempo,
                         tuple(int(round(c)) for c in pa), tuple(int(round(c)) for c in pb), motivo)
         return risco, obstaculo
+
+    # -- coleta de carga ----------------------------------------------------
+    # O veiculo encosta DEVAGAR numa carga para coleta-la: isso nao e colisao.
+    # Primeira versao (rejeitada no teste com o carrinho): usava a velocidade
+    # instantanea do veiculo E a relativa ao obstaculo. O carrinho de controle
+    # remoto anda aos trancos (6 -> 18 cm/s em poucos quadros) e a velocidade do
+    # obstaculo vem do centroide da mancha, que salta quando ela encosta -- a
+    # coleta virava CONTATO 0,1 s depois em 2/3 das vezes. Agora:
+    #   - velocidade do veiculo = DESLOCAMENTO MEDIO em janela_coleta_s (os
+    #     trancos se cancelam); a do obstaculo so precisa ficar abaixo de um
+    #     limite folgado (pega a caixa atirada contra o veiculo parado);
+    #   - so vale no LADO DE COLETA (por padrao o lado do marcador);
+    #   - trava: comecou a coleta, segue coleta enquanto estiverem encostados
+    #     (inclusive saindo com a carga); bateu rapido, segue colisao.
+    def _e_coleta(self, ponto_px, v_obst, folga_cm):
+        if self._colisao_ativa or not self._no_lado_de_coleta(ponto_px):
+            return False
+        if self._coleta_ativa and folga_cm <= self.contato_cm:
+            return True
+        if self.v_media is None or self.v_media > self.v_coleta:
+            return False
+        return float(np.hypot(*v_obst)) <= self.v_carga_max
+
+    def _velocidade_media(self, t):
+        pts = [p for p in self.historico if t - p[0] <= self.janela_coleta_s]
+        if len(pts) < 3 or pts[-1][0] - pts[0][0] < 0.4 * self.janela_coleta_s:
+            return None               # pouco historico (acabou de achar o marcador)
+        return float(np.hypot(*(pts[-1][1] - pts[0][1]))) / (pts[-1][0] - pts[0][0])
+
+    def _no_lado_de_coleta(self, ponto_px):
+        """
+        O ponto de contato esta no lado de coleta? Na aplicacao o marcador vai na
+        FRENTE do veiculo; no carrinho de teste ele esta em cima, na parte de tras
+        -- em ambos o lado de coleta e o lado do marcador: a direcao do centroide
+        do veiculo (molde) ate o centro do marcador, +-angulo_coleta_graus.
+        """
+        if self.lado_coleta == "todos":
+            return True
+        if self.pose_m is None or float(np.hypot(*self._offset_local)) < 0.02:
+            return False              # marcador no meio do molde: lado indefinido
+        centro, angulo = self.pose_m
+        r = _rot(angulo)
+        corpo = centro + r @ self._offset_local
+        lado = -(r @ self._offset_local)                  # corpo -> marcador
+        if self.lado_coleta == "oposto":
+            lado = -lado
+        rel = np.asarray(ponto_px, float) / self.px_por_metro - corpo
+        nr = float(np.hypot(*rel))
+        return nr > 1e-6 and float(np.dot(rel, lado)) / (nr * float(np.hypot(*lado))) >= self.cos_coleta
 
     def _nivel(self, folga_cm, aprox, tempo, rapidez, ja_em_alerta):
         fechando = rapidez >= self.v_min and (np.isfinite(tempo) or aprox >= self.v_min)
