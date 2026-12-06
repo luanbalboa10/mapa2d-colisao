@@ -222,6 +222,38 @@ não alarma: a faixa mostra **"COLETA DE CARGA"** e a ESP32 fica em silêncio.
 Continua colisão: encostar pelos outros lados, encostar com o veículo mais rápido que
 10 cm/s, ou algo vindo a mais de `velocidade_carga_max_cm_s` (25 cm/s) contra ele.
 
+### Carga transportada (veículo vazio × carregado)
+
+Como numa empilhadeira, o veículo pode estar **vazio** ou **carregado**, e carregado a área
+dele aumenta. O sistema guarda **dois moldes** no referencial do marcador:
+
+- **veículo vazio**: aprendido no início e **congelado** enquanto há carga (não se perde);
+- **carga**: aprendido na coleta, apagado quando a carga é largada.
+
+A área usada no risco é **vazio + carga** quando carregado: a folga até um obstáculo é
+medida a partir da face da carga (no teste: 18,2 cm calculados para 18,0 cm reais).
+
+| Estado | Como entra | Tela |
+|---|---|---|
+| VAZIO | início, ou carga largada | `VAZIO` |
+| COLETANDO | encostou devagar pelo lado de coleta | `COLETANDO` |
+| CARREGADO | o que encostou **anda junto** por `deslocamento_carregar_cm` (8 cm) | `CARREGADO: carga de N cm2` |
+| DESCARREGANDO | a carga deixou de estar onde o molde dela diz | `LARGANDO` |
+| VAZIO de novo | a carga ficou no chão e o veículo se afastou `deslocamento_largar_cm` (5 cm) | `VAZIO` |
+
+"Anda junto" = no referencial do marcador, o que encostou fica no mesmo lugar quadro a
+quadro (IoU ≥ 0,5). Um obstáculo parado no chão, visto do marcador, se move: é assim que
+"carregar" se separa de "encostar e sair". Se só encostou e foi embora, volta a VAZIO.
+
+Testes sintéticos (veículo 20 x 10 cm, marcador na traseira, caixa 10 x 10 cm):
+
+| Cenário | Estados | Alarme |
+|---|---|---|
+| coleta, transporta 20 cm, larga e se afasta | VAZIO → COLETANDO → CARREGADO → DESCARREGANDO → VAZIO | nenhum |
+| só encosta devagar e vai embora sem a caixa | VAZIO → COLETANDO → VAZIO | nenhum |
+| batida rápida | VAZIO | ALTO → CONTATO |
+| carregado, de ré rápido até uma parede | CARREGADO | ALTO a 18 cm **da carga** → CONTATO |
+
 ### Localizar × ler o QR
 
 Medido numa cena sintética renderizada pela homografia real da calibração (QR de 15 cm,
