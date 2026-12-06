@@ -178,7 +178,8 @@ class Processador(threading.Thread):
 
                 t0 = time.perf_counter()
                 topdown = self.area.aplicar(frame)
-                if self.alinhador is not None and self.alinhador.atualizar(topdown, t_quadro):
+                if self.alinhador is not None and self.alinhador.atualizar(topdown, t_quadro,
+                                                                           frame=frame):
                     topdown = self.area.aplicar(frame)   # ja com a correcao nova
                 resultado = self.detector.detectar(topdown)
 
@@ -316,10 +317,25 @@ def main():
     _frame0 = cam.ler()
     alinhador = None
     if d.get("alinhar_camera", True):
-        alinhador = AlinhadorBase(area, base)
+        caminho_cal = cfg["arquivos"]["calibracao"]
+
+        def _recalibrador(frame_cam):
+            # Camera escorregou demais: cantos de novo pelas linhas do rejunte.
+            # So aceita um ajuste bom da grade; salva para a proxima abertura.
+            from recalibrar_pelo_rejunte import cantos_pelo_rejunte
+            cantos, erro, _ = cantos_pelo_rejunte(frame_cam, area)
+            if erro > 10.0:
+                raise RuntimeError(f"ajuste da grade ruim ({erro:.1f} px)")
+            nova = AreaReferencia(cantos.tolist(), area.largura_m, area.altura_m,
+                                  area.px_por_metro, resolucao_frame=area.resolucao_frame)
+            nova.salvar(caminho_cal)
+            return cantos
+
+        alinhador = AlinhadorBase(area, base, recalibrador=_recalibrador,
+                                  recalibrar_cm=float(d.get("recalibrar_camera_cm", 4.0)))
         if _frame0 is not None:
             for _ in range(3):   # converge ja na abertura
-                alinhador.atualizar(area.aplicar(_frame0), 0.0, forcar=True)
+                alinhador.atualizar(area.aplicar(_frame0), 0.0, forcar=True, frame=_frame0)
             if np.hypot(*area.deslocamento_px) >= 1.0:
                 log.info("Camera fora da posicao da base em %.1f cm: compensado.",
                          np.hypot(*area.deslocamento_px) / area.px_por_metro * 100)
@@ -493,6 +509,9 @@ def main():
                                     "travar nele", None)
                 elif getattr(monitor, "coletando", False):
                     faixa_alerta = ("COLETA DE CARGA: encostou devagar pelo lado de coleta, nao e colisao", None)
+                elif localizador is not None and hasattr(monitor, "texto_carga"):
+                    faixa_alerta = (f"Sem risco de colisao | {monitor.texto_carga()}  "
+                                    f"({monitor.estado})", None)
                 elif localizador is not None:
                     faixa_alerta = (f"Sem risco de colisao  (objeto do QR: {monitor.estado})", None)
                 else:

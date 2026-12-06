@@ -107,6 +107,8 @@ class MonitorAlvoQR:
         velocidade_carga_max_cm_s=25.0,
         lado_coleta="marcador",
         angulo_coleta_graus=60.0,
+        deslocamento_carregar_cm=8.0,
+        deslocamento_largar_cm=5.0,
     ):
         self.px_por_metro = float(px_por_metro)
         self.px_por_cm = self.px_por_metro / 100.0
@@ -129,6 +131,8 @@ class MonitorAlvoQR:
         self.v_carga_max = float(velocidade_carga_max_cm_s) / 100.0
         self.lado_coleta = str(lado_coleta).lower()        # marcador | oposto | todos
         self.cos_coleta = float(np.cos(np.radians(angulo_coleta_graus)))
+        self.desl_carregar_m = float(deslocamento_carregar_cm) / 100.0
+        self.desl_largar_m = float(deslocamento_largar_cm) / 100.0
 
         raio = max(1, int(round(float(raio_agrupar_cm) * self.px_por_cm)))
         self._k_agrupar = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * raio + 1,) * 2)
@@ -175,6 +179,8 @@ class MonitorAlvoQR:
         self._reaprendendo = False
         self._acc = None              # media das manchas no referencial do QR (ver _aprender)
         self._n_acc = 0
+        self._esquecer_carga("vazio")
+        self._largou = False          # acabou de largar: a caixa ainda encostada nao e nova coleta
 
     def atualizar(self, resultado, pose, t):
         """
@@ -232,24 +238,26 @@ class MonitorAlvoQR:
             else:
                 self.estado = "aprendendo a forma"
         else:
-            razao = area / self.area_molde_px if self.area_molde_px else 0.0
+            esperada = self.area_molde_px + (self.area_carga_px if self.carregado else 0.0)
+            razao = area / esperada if esperada else 0.0
         limpa = bool(self.molde is not None and area and abs(razao - 1.0) <= self.tol)
 
-        if limpa and not medido:
+        if limpa and not medido and self.carga == "vazio":
             # QR borrado, mas a mancha e so o objeto: o centroide dela corrige a previsao
             centro = (np.array(self._centroide(mancha)) / self.px_por_metro
                       - _rot(angulo) @ self._offset_local)
         if limpa:
             self._candidato = None
         if (medido and not cortada and area >= self.area_minima_px
-                and not recem and self.molde is not None and 0.4 <= razao <= 1 + self.tol):
+                and not recem and self.molde is not None and 0.4 <= razao <= 1 + self.tol
+                and self.carga == "vazio"):
             # Entra na media tambem a mancha MENOR que o molde: o que e do objeto
             # aparece na maioria dos quadros e fica; o que entrou no molde por
             # acaso (sombra/papel com o carrinho parado no inicio) some em ~20
             # quadros. Mancha MAIOR fica de fora: pode ser o obstaculo encostado;
             # um caco (< 40% do molde) tambem, para nao corroer o molde.
             self._aprender(mancha, centro, angulo, t)
-        if self.molde is not None and not limpa:
+        if self.molde is not None and not limpa and self.carga == "vazio":
             self._talvez_reaprender(mancha, area, razao, cortada, medido, centro, angulo, t)
 
         if self.molde is None:
@@ -258,10 +266,10 @@ class MonitorAlvoQR:
         elif limpa:
             # o molde (media) na pose do QR: contorno estavel, que anda rigido
             # com o objeto, em vez da mancha crua deste quadro
-            pegada = self._molde_na_pose(centro, angulo, (h, w))
+            pegada = self._pegada(centro, angulo, (h, w))
             self.estado = "livre"
         else:
-            pegada = self._molde_na_pose(centro, angulo, (h, w))
+            pegada = self._pegada(centro, angulo, (h, w))
             self.estado = "encostado/fundido" if razao > 1 + self.tol else (
                 "parcial (borda ou QR perdido)" if area else "so o QR")
 
@@ -272,6 +280,12 @@ class MonitorAlvoQR:
             self.historico.append((t, centro.copy()))
             self.velocidade = self._velocidade(t)
         self.v_media = self._velocidade_media(t)
+
+        # 3b. carga transportada ---------------------------------------------
+        if medido and self.molde is not None:
+            self._atualizar_carga(m, centro, angulo, t)
+            if self.carregado:
+                pegada = self._pegada(centro, angulo, (h, w))
 
         # 4. obstaculos ------------------------------------------------------
         if limpa or self.molde is None:
@@ -302,9 +316,11 @@ class MonitorAlvoQR:
             self._colisao_ativa = True
         if not self._contato_quadro:
             self._colisao_ativa = False
+        if not self._contato_quadro:
+            self._largou = False
         if not self._coleta_quadro:
             self._coleta_ativa = False
-        elif not self._coleta_ativa:
+        elif not self._coleta_ativa and not self._largou:
             self._coleta_ativa = True
             if bruto is None:
                 self._alerta = None   # coleta reconhecida: o alarme retido cala na hora
@@ -314,6 +330,7 @@ class MonitorAlvoQR:
         self.coletando = self._coleta_ativa and not riscos
         if self.coletando:
             self.estado = "COLETA DE CARGA"
+        alvo.rotulo = {"carregado": "QR+carga", "descarregando": "QR+carga"}.get(self.carga, "QR")
         formas = [alvo]
         if riscos and obstaculo is not None:
             formas.append(obstaculo)
@@ -393,8 +410,9 @@ class MonitorAlvoQR:
             self._candidato, self._reaprendendo = None, False
             return
         menor = razao < 1 - self.tol
-        maior = (razao > 1 + self.tol and self._alerta is None
-                 and float(np.hypot(*self.velocidade)) >= self.v_min)
+        # "maior" nao vira mais molde do veiculo: carga transportada tem molde
+        # proprio (ver _atualizar_carga) e o molde vazio fica congelado
+        maior = False
         if not (menor or maior):
             self._candidato, self._reaprendendo = None, False
             return
@@ -410,6 +428,148 @@ class MonitorAlvoQR:
                          self.area_molde_px / self.px_por_cm ** 2, area / self.px_por_cm ** 2)
             self._reaprendendo = True
             self._aprender(mancha, centro, angulo, t, alfa=self._ALFA_REAPRENDER)
+
+    # -- carga transportada -------------------------------------------------
+    # Dois moldes no referencial do marcador: o do VEICULO VAZIO (self.molde),
+    # congelado enquanto ha carga, e o da CARGA (self.molde_carga). A pegada usada
+    # no risco e vazio + carga quando carregado, so vazio quando nao.
+    #
+    #   vazio --coleta (encostou devagar no lado de coleta)--> coletando
+    #   coletando --o que encostou anda JUNTO por deslocamento_carregar_cm--> carregado
+    #   coletando --o que encostou ficou no chao / sumiu--> vazio (so encostou)
+    #   carregado --a carga deixa de estar onde o molde dela diz--> descarregando
+    #   descarregando --veiculo se afastou deslocamento_largar_cm--> vazio
+    #   descarregando --a carga voltou ao lugar--> carregado
+    #
+    # "Anda junto": o excesso (o que e detectado alem do veiculo vazio, encostado
+    # nele pelo lado de coleta), levado ao referencial do marcador, fica no mesmo
+    # lugar quadro a quadro (IoU com a media). Um obstaculo parado no chao, visto
+    # do marcador, se move -- e assim que "carregar" se separa de "raspar em algo".
+    _IOU_RIGIDA = 0.5
+    _ALFA_CARGA = 0.05
+    _PRESENCA_OK = 0.6
+    _PRESENCA_SAIU = 0.4
+
+    @property
+    def carregado(self):
+        return self.carga in ("carregado", "descarregando") and bool(self.molde_carga)
+
+    def _esquecer_carga(self, estado):
+        self.carga = estado           # vazio | coletando | carregado | descarregando
+        self.molde_carga = None
+        self.area_carga_px = 0.0
+        self._acc_carga, self._n_carga = None, 0
+        self._ref_carga = None        # posicao do veiculo quando a fase comecou (m)
+        self._falta_carga = 0
+
+    def texto_carga(self):
+        if self.carga == "vazio" or self.molde is None:
+            return "VAZIO"
+        if self.carga == "coletando":
+            return "COLETANDO (confirmando se a carga anda junto)"
+        txt = f"CARREGADO: carga de {self.area_carga_px / self.px_por_cm ** 2:.0f} cm2"
+        return txt + (" -- LARGANDO" if self.carga == "descarregando" else "")
+
+    def _excesso_local(self, m, centro, angulo):
+        """O que esta alem do veiculo vazio, encostado nele pelo lado de coleta, no
+        referencial do marcador (float 0/1, grade de _para_local)."""
+        h, w = m.shape
+        vazio = self._molde_na_pose(centro, angulo, (h, w)).astype(np.uint8)
+        ex = (m > 0) & ~(cv2.dilate(vazio, self._k_margem) > 0)
+        ex = cv2.morphologyEx(ex.astype(np.uint8), cv2.MORPH_OPEN, self._k_sobra)
+        perto = cv2.dilate(vazio, self._k_perto) > 0
+        n, rot, st, cents = cv2.connectedComponentsWithStats(ex, connectivity=8)
+        sel = np.zeros(n, bool)
+        for k in range(1, n):
+            if (st[k, cv2.CC_STAT_AREA] >= self.area_minima_px and (perto & (rot == k)).any()
+                    and self._no_lado_de_coleta(cents[k])):
+                sel[k] = True
+        lado = int(round(2 * self._MEIO_ACC_CM * self.px_por_cm))
+        return cv2.warpAffine(sel[rot].astype(np.float32), self._para_local(centro, angulo),
+                              (lado, lado), flags=cv2.INTER_LINEAR)
+
+    def _atualizar_carga(self, m, centro, angulo, t):
+        if self.carga == "vazio":
+            if self._coleta_ativa and not self._largou:
+                self._esquecer_carga("coletando")
+                self._ref_carga = centro.copy()
+                log.info("carga: COLETANDO -- confirmando se o que encostou anda junto")
+            return
+        desl = float(np.hypot(*(centro - self._ref_carga))) if self._ref_carga is not None else 0.0
+
+        if self.carga == "coletando":
+            local = self._excesso_local(m, centro, angulo)
+            if local.sum() < self.area_minima_px:
+                self._falta_carga += 1
+                if self._falta_carga > 15:          # ~0,5 s sem nada encostado
+                    log.info("carga: nada encostado -- continua VAZIO")
+                    self._esquecer_carga("vazio")
+                return
+            self._falta_carga = 0
+            if self._acc_carga is not None and desl >= 0.03:
+                iou = self._iou(local >= 0.5, self._acc_carga >= 0.5)
+                if iou < self._IOU_RIGIDA:
+                    log.info("carga: o que encostou nao anda junto (IoU %.2f) -- continua VAZIO", iou)
+                    self._esquecer_carga("vazio")
+                    return
+            self._acumular_carga(local, alfa=None)
+            if desl >= self.desl_carregar_m and self._n_carga >= 10:
+                self.carga, self._ref_carga = "carregado", None
+                log.info("carga: CARREGADO -- carga de %.0f cm2 anda junto com o veiculo (%.0f cm)",
+                         self.area_carga_px / self.px_por_cm ** 2, desl * 100)
+            return
+
+        # carregado / descarregando: a carga ainda esta onde o molde dela diz?
+        h, w = m.shape
+        no_lugar = self._poligonos_na_pose(self.molde_carga, centro, angulo, (h, w))
+        presenca = float((no_lugar & (m > 0)).sum()) / max(float(no_lugar.sum()), 1.0)
+        if presenca >= self._PRESENCA_OK:
+            if self.carga == "descarregando":
+                log.info("carga: voltou ao lugar -- CARREGADO")
+            self.carga, self._ref_carga = "carregado", None
+            local = self._excesso_local(m, centro, angulo)
+            if self._iou(local >= 0.5, self._acc_carga >= 0.5) >= self._IOU_RIGIDA:
+                self._acumular_carga(local, alfa=self._ALFA_CARGA)   # refina devagar
+            return
+        if self.carga == "carregado":
+            self.carga, self._ref_carga = "descarregando", centro.copy()
+            return
+        if presenca < self._PRESENCA_SAIU and desl >= self.desl_largar_m:
+            log.info("carga: LARGADA (o veiculo se afastou %.0f cm dela) -- VAZIO", desl * 100)
+            self._esquecer_carga("vazio")
+            self._largou = True
+
+    def _acumular_carga(self, local, alfa):
+        if self._acc_carga is None:
+            self._acc_carga, self._n_carga = local, 1
+        else:
+            self._n_carga += 1
+            a = max(1.0 / self._n_carga, self._ALFA_MIN if alfa is None else alfa)
+            self._acc_carga = (1 - a) * self._acc_carga + a * local
+        forma = (self._acc_carga >= 0.5).astype(np.uint8)
+        conts, _ = cv2.findContours(forma, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        meio = self._MEIO_ACC_CM * self.px_por_cm
+        self.molde_carga = [(c.reshape(-1, 2).astype(float) - meio) / self.px_por_metro for c in conts]
+        self.area_carga_px = float(forma.sum())
+
+    @staticmethod
+    def _iou(a, b):
+        uniao = float((a | b).sum())
+        return float((a & b).sum()) / uniao if uniao else 0.0
+
+    def _pegada(self, centro, angulo, forma):
+        p = self._molde_na_pose(centro, angulo, forma)
+        if self.carregado:
+            p |= self._poligonos_na_pose(self.molde_carga, centro, angulo, forma)
+        return p
+
+    def _poligonos_na_pose(self, polis_m, centro, angulo, forma):
+        img = np.zeros(forma, np.uint8)
+        if polis_m:
+            r = _rot(angulo)
+            cv2.fillPoly(img, [np.round((p @ r.T + centro) * self.px_por_metro).astype(np.int32)
+                               for p in polis_m], 1)
+        return img > 0
 
     def _molde_na_pose(self, centro, angulo, forma):
         img = np.zeros(forma, np.uint8)
@@ -512,7 +672,7 @@ class MonitorAlvoQR:
             if not (1 - self.variacao_area_max) <= a / max(r["area"], 1.0) <= 1 / (1 - self.variacao_area_max):
                 r["hist"].clear()        # juntou/partiu: o centroide salta, nao e movimento
             r["hist"].append((t, c))
-            r.update(centro=c, area=a, t=t, vel=self._regressao(r["hist"], t))
+            r.update(centro=c, area=a, t=t, vel=self._vel_obstaculo(r["hist"], t))
             novos.append(r)
             vel[lab] = r["vel"]
         for lab, (c, a) in atuais.items():
@@ -523,6 +683,21 @@ class MonitorAlvoQR:
                 vel[lab] = np.zeros(2)
         self._obst = novos
         return vel
+
+    _DESLOC_OBST_MIN_M = 0.015
+
+    def _vel_obstaculo(self, hist, t):
+        """
+        Velocidade do obstaculo pelo centroide, mas so se ele ANDOU de verdade
+        (>= 1,5 cm na janela). Medido com o carrinho parado ao lado de um anel de
+        fita: a borda da mancha do anel treme, o centroide salta milimetros e a
+        regressao dava 5 a 40 cm/s de "aproximacao" -- ALTO falso com tudo parado.
+        Uma caixa empurrada de verdade a 5 cm/s anda 2 cm em 0,4 s.
+        """
+        pts = [p for p in hist if t - p[0] <= self.janela_s]
+        if len(pts) < 3 or float(np.hypot(*(pts[-1][1] - pts[0][1]))) < self._DESLOC_OBST_MIN_M:
+            return np.zeros(2)
+        return self._regressao(hist, t)
 
     def _risco(self, alvo, obst, t):
         """
