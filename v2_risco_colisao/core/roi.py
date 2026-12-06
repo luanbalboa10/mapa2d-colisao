@@ -62,6 +62,15 @@ class AreaReferencia:
         """Correcao so de translacao (dx, dy) px em relacao a calibracao."""
         self.definir_correcao(np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1]], dtype=np.float64))
 
+    def recalibrar(self, cantos_px):
+        """Nova calibracao (cantos medidos de novo, ex.: pelo rejunte); zera a correcao."""
+        self.cantos_px = np.asarray(cantos_px, dtype=np.float32)
+        destino = np.float32([[0, 0], [self.largura_px - 1, 0],
+                              [self.largura_px - 1, self.altura_px - 1], [0, self.altura_px - 1]])
+        self._M_calibrada = cv2.getPerspectiveTransform(self.cantos_px, destino).astype(np.float64)
+        self._cantos_calibrados = self.cantos_px.copy()
+        self.definir_correcao(np.eye(3))
+
     def definir_correcao(self, C):
         """
         Corrige uma camera que andou depois da calibracao: a vista top-down passa
@@ -222,8 +231,19 @@ class AlinhadorBase:
     """
 
     def __init__(self, area, base_topdown, intervalo_s=1.0, max_cm=8.0,
-                 resposta_min=0.08, minimo_px=0.3):
+                 resposta_min=0.08, minimo_px=0.3, recalibrador=None, recalibrar_cm=4.0,
+                 intervalo_recal_s=5.0):
         self.area = area
+        # Camera escorregou mais que `recalibrar_cm`: em vez de so empurrar a vista
+        # (que nao corrige giro/inclinacao e tem limite em max_cm), mede os cantos
+        # de novo pelas linhas do rejunte -- recalibrador(frame) -> cantos ou erro.
+        # A base continua valendo: ela e a vista de cima do chao, e com a
+        # calibracao certa o chao ao vivo volta a cair em cima dela.
+        self.recalibrador = recalibrador
+        self.recalibrar_px = float(recalibrar_cm) * area.px_por_metro / 100.0
+        self.intervalo_recal_s = float(intervalo_recal_s)
+        self._t_recal = -1e9
+        self.recalibracoes = 0
         self.intervalo_s = float(intervalo_s)
         self.max_px = float(max_cm) * area.px_por_metro / 100.0
         self.resposta_min = float(resposta_min)
@@ -250,11 +270,33 @@ class AlinhadorBase:
         (dx, dy), resp = cv2.phaseCorrelate(self._base, self._bordas(topdown), self._janela)
         return dx, dy, resp
 
-    def atualizar(self, topdown, t, forcar=False):
-        """Chamar a cada quadro (barato fora do intervalo). True se corrigiu."""
+    def _tentar_recalibrar(self, frame, t, motivo_cm):
+        if self.recalibrador is None or frame is None or t - self._t_recal < self.intervalo_recal_s:
+            return False
+        self._t_recal = t
+        try:
+            cantos = self.recalibrador(frame)
+        except Exception as e:      # linhas escondidas, pessoa na frente...: tenta depois
+            log.info("Recalibracao pelo rejunte nao deu agora (%s); tento de novo em %.0f s.",
+                     e, self.intervalo_recal_s)
+            return False
+        self.area.recalibrar(cantos)
+        self.recalibracoes += 1
+        log.warning("Camera andou %.1f cm: RECALIBRADA sozinha pelas linhas do piso (n. %d).",
+                    motivo_cm, self.recalibracoes)
+        return True
+
+    def atualizar(self, topdown, t, forcar=False, frame=None):
+        """Chamar a cada quadro (barato fora do intervalo). True se corrigiu.
+        Com `frame` (imagem da camera), recalibra pelo rejunte quando a camera
+        andou demais."""
         if not forcar and t - self._t < self.intervalo_s:
             return False
         self._t = t
+        atual_cm = np.hypot(*self.area.deslocamento_px) / self.area.px_por_metro * 100
+        if np.hypot(*self.area.deslocamento_px) > self.recalibrar_px:
+            if self._tentar_recalibrar(frame, t, atual_cm):
+                return True
         dx, dy, resp = self.medir(topdown)
         self.ultima_resposta = resp
         if resp < self.resposta_min or np.hypot(dx, dy) < self.minimo_px:
@@ -264,6 +306,11 @@ class AlinhadorBase:
         self.area.definir_correcao(T @ anterior)
         total_cm = np.hypot(*self.area.deslocamento_px) / self.area.px_por_metro * 100
         if total_cm > self.max_px / self.area.px_por_metro * 100:
+            # A recalibracao parte da posicao JA CORRIGIDA pela medicao (preve as
+            # linhas do rejunte perto de onde estao); se nao der, desfaz.
+            if self._tentar_recalibrar(frame, t, total_cm):
+                return True
+            self.area.definir_correcao(anterior)
             log.warning("Camera parece ter andado %.1f cm: mais do que o alinhamento automatico "
                         "corrige. Recalibre (python recalibrar_pelo_rejunte.py).", total_cm)
             self.area.definir_correcao(anterior)

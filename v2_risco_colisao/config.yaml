@@ -81,6 +81,8 @@ deteccao:
                           # = 0,25 cm). Absorve o que sobra de giro da camera (1-2 px) nas
                           # linhas finas do rejunte; objeto real difere da vizinhanca toda.
                           # 0 = comparacao pixel a pixel (como antes).
+  recalibrar_camera_cm: 4.0  # camera escorregou mais que isso: recalibra SOZINHA pelas linhas do
+                            # rejunte (corrige giro/inclinacao tambem) e salva a calibracao
   limiar_fraco: 0.5       # histerese espacial (como no Canny): pixel acima do limiar e
                           # semente; acima de limiar_fraco x limiar so entra se estiver
                           # ligado a uma semente. Recupera o MIOLO de objeto claro sobre
@@ -140,6 +142,10 @@ colisao:
   lado_coleta: marcador        # marcador = lado onde esta o marcador (na aplicacao, a frente;
                                # no carrinho de teste, a traseira); oposto; todos = qualquer lado
   angulo_coleta_graus: 60.0    # abertura do lado de coleta, para cada lado
+  # carga transportada: molde do veiculo VAZIO congelado + molde da CARGA
+  deslocamento_carregar_cm: 8.0  # depois da coleta, o que encostou precisa andar junto isso
+                               # (no referencial do marcador) para virar carga
+  deslocamento_largar_cm: 5.0  # a carga ficou no chao e o veiculo se afastou isso: largou
 
 # 5b. Marcador do objeto vigiado (modo qrcode). Gere o QR com: python gerar_qrcode.py
 marcador:
@@ -153,7 +159,7 @@ marcador:
 # 6. Alarme fisico na ESP32 (firmware/alerta_colisao)
 esp32:
   habilitado: true
-  transporte: serial # serial (cabo USB, menor atraso: ~2 ms) ou wifi (UDP; placa cria a rede ALERTA_COLISAO)
+  transporte: wifi   # serial (cabo USB, menor atraso: ~2 ms) ou wifi (UDP; placa cria a rede ALERTA_COLISAO)
   # -- transporte wifi --
   host: auto         # "auto" acha a placa na rede (broadcast/mDNS); ou fixe o IP, ex.: 192.168.0.50
   porta_udp: 4210

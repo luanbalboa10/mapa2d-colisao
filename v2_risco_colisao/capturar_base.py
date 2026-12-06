@@ -179,6 +179,22 @@ def main():
                       "e tecle ESPACO de novo.")
                 continue
             if tecla == 32:  # ESPACO
+                # A base tem de nascer na geometria CERTA do piso: se a camera
+                # escorregou desde a calibracao, a base sai deslocada e nada
+                # depois bate com ela (aconteceu: 11,8 cm). Recalibra antes.
+                try:
+                    from recalibrar_pelo_rejunte import cantos_pelo_rejunte
+                    cantos, erro, _ = cantos_pelo_rejunte(frame, area)
+                    if erro > 10.0:
+                        raise RuntimeError(f"ajuste da grade ruim ({erro:.1f} px)")
+                    desloc = float(np.linalg.norm(cantos - area.cantos_px, axis=1).max())
+                    area.recalibrar(cantos)
+                    area.salvar(cfg["arquivos"]["calibracao"])
+                    print(f"Calibracao conferida pelo rejunte (cantos andaram ate {desloc:.0f} px, "
+                          f"erro {erro:.1f} px) e salva.")
+                except Exception as e:
+                    print(f"AVISO: nao deu para conferir a calibracao pelo rejunte ({e}). "
+                          f"Capturando com a calibracao atual.")
                 print(f"Coletando {N_FRAMES} frames distintos para a mediana...")
                 base, relatorio = capturar_base_com_relatorio(cam, area)
                 break
