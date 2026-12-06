@@ -491,6 +491,8 @@ def main():
                 elif localizador is not None and not rastros:
                     faixa_alerta = ("Objeto do QR nao encontrado: deixe-o PARADO e visivel para a camera "
                                     "travar nele", None)
+                elif getattr(monitor, "coletando", False):
+                    faixa_alerta = ("COLETA DE CARGA: encostou devagar pelo lado de coleta, nao e colisao", None)
                 elif localizador is not None:
                     faixa_alerta = (f"Sem risco de colisao  (objeto do QR: {monitor.estado})", None)
                 else:
