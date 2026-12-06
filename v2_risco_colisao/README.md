@@ -204,6 +204,24 @@ tem velocidade confiável).
 Objeto do QR fora de vista por mais de `perda_rastro_s` (e sem mancha que permita
 seguir a forma): o alarme se cala e a faixa avisa "Objeto do QR não encontrado".
 
+### Coleta de carga (encostar devagar não é colisão)
+
+O veículo encosta nas cargas para coletá-las. Encostar **devagar** pelo **lado de coleta**
+não alarma: a faixa mostra **"COLETA DE CARGA"** e a ESP32 fica em silêncio.
+
+- **Lado de coleta** (`lado_coleta: marcador`): o lado onde está o marcador, ±60°. Na
+  aplicação o marcador vai na frente do veículo; no carrinho de teste ele está em cima,
+  na traseira, então lá a coleta é pela traseira.
+- **Devagar**: a velocidade **média** do veículo em `janela_coleta_s` (1 s) até
+  `velocidade_coleta_cm_s` (10 cm/s). A média, e não a velocidade instantânea, porque o
+  carrinho anda aos trancos.
+- **Trava**: começou a coleta, segue coleta enquanto estiverem encostados (inclusive
+  saindo com a carga). Uma batida (CONTATO) segue colisão até se separarem, mesmo que o
+  veículo pare.
+
+Continua colisão: encostar pelos outros lados, encostar com o veículo mais rápido que
+10 cm/s, ou algo vindo a mais de `velocidade_carga_max_cm_s` (25 cm/s) contra ele.
+
 ### Localizar × ler o QR
 
 Medido numa cena sintética renderizada pela homografia real da calibração (QR de 15 cm,

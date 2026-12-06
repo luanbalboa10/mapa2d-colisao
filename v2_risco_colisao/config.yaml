@@ -132,6 +132,14 @@ colisao:
                                # maior = encostado em algo; menor = cortado pela borda/parcial
   reaprender_s: 1.5            # area diferente do molde, estavel por isso e sem alerta: a forma
                                # mudou de verdade (carga colocada/retirada) e e reaprendida
+  # coleta de carga: encostar DEVAGAR pelo lado de coleta e pegar carga, nao colisao
+  velocidade_coleta_cm_s: 10.0 # velocidade MEDIA do veiculo (na janela abaixo) ate isso = devagar
+  janela_coleta_s: 1.0         # janela da media: o carrinho anda aos trancos, a media os cancela
+  velocidade_carga_max_cm_s: 25.0  # obstaculo mais rapido que isso vindo contra o veiculo e
+                               # colisao mesmo com ele parado (caixa atirada)
+  lado_coleta: marcador        # marcador = lado onde esta o marcador (na aplicacao, a frente;
+                               # no carrinho de teste, a traseira); oposto; todos = qualquer lado
+  angulo_coleta_graus: 60.0    # abertura do lado de coleta, para cada lado
 
 # 5b. Marcador do objeto vigiado (modo qrcode). Gere o QR com: python gerar_qrcode.py
 marcador:
